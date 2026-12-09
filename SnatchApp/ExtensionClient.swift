@@ -22,7 +22,18 @@ final class ExtensionClient: NSObject, SnatchHostXPCProtocol {
 
     func connect() {
         queue.async { [weak self] in
+            self?.reconnectAttempt = 0
             self?.connectLocked()
+        }
+    }
+
+    /// Forces an immediate reconnect attempt (resetting exponential backoff) when
+    /// the user re-enables a provider after both providers were turned off.
+    func reconnectIfNeeded() {
+        queue.async { [weak self] in
+            guard let self, self.connection == nil else { return }
+            self.reconnectAttempt = 0
+            self.connectLocked()
         }
     }
 

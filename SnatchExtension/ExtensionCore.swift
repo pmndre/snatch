@@ -79,13 +79,17 @@ final class ExtensionCore: NSObject, NSXPCListenerDelegate, SnatchExtensionXPCPr
 
     func startIPCListener() {
         stateQueue.async { [weak self] in
-            guard let self, self.listener == nil else { return }
-            let xpcListener = NSXPCListener(machServiceName: SharedConstants.machServiceName)
-            xpcListener.delegate = self
-            xpcListener.resume()
-            self.listener = xpcListener
-            self.logger.info("XPC Mach service listening on \(SharedConstants.machServiceName, privacy: .public)")
+            self?.startIPCListenerLocked()
         }
+    }
+
+    private func startIPCListenerLocked() {
+        guard listener == nil else { return }
+        let xpcListener = NSXPCListener(machServiceName: SharedConstants.machServiceName)
+        xpcListener.delegate = self
+        xpcListener.resume()
+        listener = xpcListener
+        logger.info("XPC Mach service listening on \(SharedConstants.machServiceName, privacy: .public)")
     }
 
     func stopIPCListenerIfIdleLocked() {
@@ -329,15 +333,25 @@ final class ExtensionCore: NSObject, NSXPCListenerDelegate, SnatchExtensionXPCPr
 
     func setFilterRunning(_ running: Bool) {
         stateQueue.async { [weak self] in
-            self?.stats.filterRunning = running
-            if !running { self?.stopIPCListenerIfIdleLocked() }
+            guard let self else { return }
+            self.stats.filterRunning = running
+            if running {
+                self.startIPCListenerLocked()
+            } else {
+                self.stopIPCListenerIfIdleLocked()
+            }
         }
     }
 
     func setDNSProxyRunning(_ running: Bool) {
         stateQueue.async { [weak self] in
-            self?.stats.dnsProxyRunning = running
-            if !running { self?.stopIPCListenerIfIdleLocked() }
+            guard let self else { return }
+            self.stats.dnsProxyRunning = running
+            if running {
+                self.startIPCListenerLocked()
+            } else {
+                self.stopIPCListenerIfIdleLocked()
+            }
         }
     }
 

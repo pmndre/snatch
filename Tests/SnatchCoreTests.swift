@@ -1214,4 +1214,44 @@ final class SnatchCoreTests: XCTestCase {
         }
         wait(for: [done], timeout: 2.0)
     }
+
+    func testTailscaleMagicDNSPassthroughAndResolverMatching() {
+        let defaults = DNSConfig()
+        XCTAssertTrue(defaults.bypassLocalDomains.contains("ts.net"))
+        XCTAssertTrue(RuleEngine.isLocalBypassDomain("mac.tail784ebe.ts.net", bypassSuffixes: defaults.bypassLocalDomains))
+        XCTAssertTrue(RuleEngine.isLocalBypassDomain("ts.net", bypassSuffixes: defaults.bypassLocalDomains))
+        XCTAssertFalse(RuleEngine.isLocalBypassDomain("example.com", bypassSuffixes: defaults.bypassLocalDomains))
+
+        XCTAssertTrue(RuleEngine.isLocalOrTailscaleDNSResolverIP("100.100.100.100"))
+        XCTAssertTrue(RuleEngine.isLocalOrTailscaleDNSResolverIP("::ffff:100.100.100.100"))
+        XCTAssertTrue(RuleEngine.isLocalOrTailscaleDNSResolverIP("fd7a:115c:a1e0::53"))
+        XCTAssertTrue(RuleEngine.isLocalOrTailscaleDNSResolverIP("FD7A:115C:A1E0::53"))
+        XCTAssertTrue(RuleEngine.isLocalOrTailscaleDNSResolverIP("127.0.0.1"))
+        XCTAssertTrue(RuleEngine.isLocalOrTailscaleDNSResolverIP("::1"))
+
+        XCTAssertFalse(RuleEngine.isLocalOrTailscaleDNSResolverIP("192.168.1.1"))
+        XCTAssertFalse(RuleEngine.isLocalOrTailscaleDNSResolverIP("9.9.9.9"))
+        XCTAssertFalse(RuleEngine.isLocalOrTailscaleDNSResolverIP("1.1.1.1"))
+        XCTAssertFalse(RuleEngine.isLocalOrTailscaleDNSResolverIP("100.64.0.1"))
+    }
+
+    func testWireGuardTailscaleIfscopeRouteCommandIsSafeForAppleScript() {
+        let up = WireGuardManager.tailscaleIfscopeRouteCommand(action: "up")
+        let down = WireGuardManager.tailscaleIfscopeRouteCommand(action: "down")
+
+        // Must be embedded directly in `do shell script "..."` without escaping surprises.
+        XCTAssertFalse(up.contains("\""))
+        XCTAssertFalse(up.contains("\\"))
+        XCTAssertFalse(down.contains("\""))
+        XCTAssertFalse(down.contains("\\"))
+
+        XCTAssertTrue(up.contains("add -inet default"))
+        XCTAssertTrue(up.contains("add -inet6 default"))
+        XCTAssertTrue(up.contains("-ifscope"))
+        XCTAssertTrue(up.contains("utun*"))
+
+        XCTAssertTrue(down.contains("delete -inet default -ifscope"))
+        XCTAssertTrue(down.contains("delete -inet6 default -ifscope"))
+        XCTAssertTrue(down.contains("utun*"))
+    }
 }

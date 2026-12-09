@@ -212,9 +212,12 @@ final class DNSProxyProvider: NEDNSProxyProvider {
             return
         }
 
-        // 2. Local / LAN / split-DNS passthrough or system mode
+        // 2. Local / LAN / Tailscale MagicDNS / split-DNS passthrough or system mode
+        let targetResolverIP = Self.endpointHostString(originalEndpoint)
+        let isLocalOrTailscaleResolver = targetResolverIP.map { RuleEngine.isLocalOrTailscaleDNSResolverIP($0) } ?? false
         if !dnsConfig.enabled
             || dnsConfig.upstreamMode == .system
+            || isLocalOrTailscaleResolver
             || (question != nil && RuleEngine.isLocalBypassDomain(question!.domain, bypassSuffixes: dnsConfig.bypassLocalDomains)) {
             forwardPlainUDP(queryData, to: originalEndpoint) { responseData in
                 self.finishQuery(
@@ -467,5 +470,23 @@ final class DNSProxyProvider: NEDNSProxyProvider {
             }
         }
         connection.start(queue: workQueue)
+    }
+
+    private static func endpointHostString(_ endpoint: Network.NWEndpoint) -> String? {
+        guard case .hostPort(let host, _) = endpoint else { return nil }
+        switch host {
+        case .ipv4(let addr):
+            return "\(addr)"
+        case .ipv6(let addr):
+            let s = "\(addr)"
+            if let pct = s.firstIndex(of: "%") {
+                return String(s[..<pct])
+            }
+            return s
+        case .name(let name, _):
+            return name
+        @unknown default:
+            return nil
+        }
     }
 }
