@@ -87,7 +87,7 @@ final class FilterDataProvider: NEFilterDataProvider {
             hostnameSource = "dns_cache"
         }
 
-        let (config, compiledRules, agentConnected, hostConnected) = ExtensionCore.shared.currentPolicyState()
+        let (config, compiledRules, agentConnected, hostConnected, controlPlane) = ExtensionCore.shared.currentPolicyState()
 
         let isTCP = socketFlow.socketProtocol == IPPROTO_TCP
         let needsPeek = RuleEngine.needsHostnamePeek(
@@ -107,7 +107,8 @@ final class FilterDataProvider: NEFilterDataProvider {
             remotePort: remotePort,
             networkProtocol: proto,
             compiledRules: compiledRules,
-            config: config
+            config: config,
+            activeControlPlane: controlPlane
         ) {
             let isUnconditionalFastPath =
                 eval.reason == "loopback_fastpath"
@@ -321,7 +322,7 @@ final class FilterDataProvider: NEFilterDataProvider {
         hostnameSource: String?,
         allowPause: Bool
     ) -> NEFilterDataVerdict {
-        let (config, compiledRules, agentConnected, hostConnected) = ExtensionCore.shared.currentPolicyState()
+        let (config, compiledRules, agentConnected, hostConnected, controlPlane) = ExtensionCore.shared.currentPolicyState()
 
         if let eval = RuleEngine.evaluate(
             process: ctx.process,
@@ -330,7 +331,8 @@ final class FilterDataProvider: NEFilterDataProvider {
             remotePort: ctx.remotePort,
             networkProtocol: ctx.networkProtocol,
             compiledRules: compiledRules,
-            config: config
+            config: config,
+            activeControlPlane: controlPlane
         ) {
             ExtensionCore.shared.recordConnection(ConnectionEvent(
                 process: ctx.process,

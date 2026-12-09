@@ -12,12 +12,14 @@ final class LocalHTTPServer {
     private let mcpQueue = DispatchQueue(label: "dev.drcmda.snatch.mcp", qos: .userInitiated, attributes: .concurrent)
     private let countLock = NSLock()
     private var _sseClientCount = 0
+    private var _controlPlaneIdentity = ControlPlaneIdentity()
     private let port: UInt16
     private let bearerToken: String
     private let mcpHandler: MCPHandler
 
     private var listener: NWListener?
     private var sseClients: [UUID: NWConnection] = [:]
+    private var sseClientPIDs: [UUID: Int32] = [:]
     private var keepaliveTimer: DispatchSourceTimer?
     /// Hard cap on one HTTP request (headers + body), enforced both while
     /// accumulating and against the declared Content-Length.
@@ -33,6 +35,7 @@ final class LocalHTTPServer {
     private var requestTimers: [ObjectIdentifier: DispatchSourceTimer] = [:]
 
     var onSSEClientCountChanged: ((Int) -> Void)?
+    var onControlPlaneIdentityChanged: ((ControlPlaneIdentity) -> Void)?
 
     init(port: UInt16, bearerToken: String, mcpHandler: MCPHandler) {
         self.port = port
@@ -94,6 +97,7 @@ final class LocalHTTPServer {
                 conn.cancel()
             }
             self?.sseClients.removeAll()
+            self?.sseClientPIDs.removeAll()
             self?.notifyClientCount()
         }
     }
@@ -102,6 +106,12 @@ final class LocalHTTPServer {
         countLock.lock()
         defer { countLock.unlock() }
         return _sseClientCount
+    }
+
+    var currentControlPlaneIdentity: ControlPlaneIdentity {
+        countLock.lock()
+        defer { countLock.unlock() }
+        return _controlPlaneIdentity
     }
 
     func broadcastEvent<T: Encodable>(name: String, id: String? = nil, payload: T) {
@@ -131,6 +141,7 @@ final class LocalHTTPServer {
     }
 
     private func removeSSEClient(id: UUID) {
+        sseClientPIDs.removeValue(forKey: id)
         if let conn = sseClients.removeValue(forKey: id) {
             conn.cancel()
             notifyClientCount()
@@ -140,12 +151,23 @@ final class LocalHTTPServer {
     private func notifyClientCount() {
         updateKeepaliveTimerLocked()
         let count = sseClients.count
+        let identity = ProcessInspector.controlPlaneIdentity(forPeerPIDs: Array(sseClientPIDs.values))
         countLock.lock()
+        let identityChanged = _controlPlaneIdentity != identity
         _sseClientCount = count
+        _controlPlaneIdentity = identity
         countLock.unlock()
+        if identityChanged, let idCb = onControlPlaneIdentityChanged {
+            DispatchQueue.main.async { idCb(identity) }
+        }
         if let cb = onSSEClientCountChanged {
             DispatchQueue.main.async { cb(count) }
         }
+    }
+
+    private func resolveLoopbackPeerPID(for connection: NWConnection) -> Int32? {
+        guard case .hostPort(_, let remotePort) = connection.endpoint else { return nil }
+        return ProcessInspector.findLoopbackTCPClientPID(clientPort: remotePort.rawValue, serverPort: port)
     }
 
     // MARK: - HTTP Connection Framing
@@ -329,6 +351,10 @@ final class LocalHTTPServer {
         : snatch-connected\n\n
         """
         sseClients[clientID] = connection
+        if let peerPID = resolveLoopbackPeerPID(for: connection) {
+            sseClientPIDs[clientID] = peerPID
+            logger.info("Authenticated SSE control-plane client connected (pid=\(peerPID))")
+        }
         notifyClientCount()
 
         connection.stateUpdateHandler = { [weak self] state in

@@ -43,6 +43,7 @@ public enum RuleEngine {
         networkProtocol: String,
         rules: [FirewallRule],
         config: SnatchConfig,
+        activeControlPlane: ControlPlaneIdentity? = nil,
         now: Date = Date()
     ) -> RuleEvaluationResult? {
         evaluate(
@@ -53,6 +54,7 @@ public enum RuleEngine {
             networkProtocol: networkProtocol,
             compiledRules: CompiledRuleTable(rules: rules),
             config: config,
+            activeControlPlane: activeControlPlane,
             now: now
         )
     }
@@ -67,6 +69,7 @@ public enum RuleEngine {
         networkProtocol: String,
         compiledRules: CompiledRuleTable,
         config: SnatchConfig,
+        activeControlPlane: ControlPlaneIdentity? = nil,
         now: Date = Date()
     ) -> RuleEvaluationResult? {
         // 0. Always fast-path allow loopback, Snatch itself, and Pine's control plane to prevent deadlock.
@@ -78,7 +81,7 @@ public enum RuleEngine {
            process.teamID == SharedConstants.teamID {
             return RuleEvaluationResult(action: .allow, reason: "snatch_self")
         }
-        if isPineControlPlaneProcess(process) {
+        if isPineControlPlaneProcess(process, activeControlPlane: activeControlPlane) {
             return RuleEvaluationResult(action: .allow, reason: "pine_control_plane")
         }
 
@@ -301,17 +304,39 @@ public enum RuleEngine {
     /// Deliberately NOT based on command-line substrings or parent-path substrings:
     /// argv is attacker-controlled (`exec -a '…/.pine/pine.js' /tmp/evil` must not
     /// earn a blanket allow) and any user-level process can place a binary under
-    /// `~/.pine/`. Only two kernel-derived identities qualify:
-    ///   1. the connecting binary itself lives inside /Applications/Pine.app/, or
+    /// `~/.pine/`. Only kernel-derived identities qualify:
+    ///   1. the connecting binary itself lives inside /Applications/Pine.app/,
     ///   2. its *responsible* process (sourceProcessAuditToken, resolved by the
-    ///      kernel to the app that launched it) is Pine.app — this covers helper
-    ///      interpreters Pine spawns without trusting their argv.
-    public static func isPineControlPlaneProcess(_ process: ProcessIdentity) -> Bool {
+    ///      kernel to the app that launched it) is /Applications/Pine.app/, or
+    ///   3. it matches an active, Bearer-authenticated Pine client connected to
+    ///      Snatch's localhost SSE server (`activeControlPlane`: exact peer PID,
+    ///      direct child of that PID, or its kernel-resolved enclosing `Pine.app/`
+    ///      bundle — covering dev builds and CLI daemons without path spoofing).
+    public static func isPineControlPlaneProcess(
+        _ process: ProcessIdentity,
+        activeControlPlane: ControlPlaneIdentity? = nil
+    ) -> Bool {
         if process.path.hasPrefix(pineAppPathPrefix) {
             return true
         }
         if let responsible = process.responsiblePath, responsible.hasPrefix(pineAppPathPrefix) {
             return true
+        }
+        if let active = activeControlPlane, !active.isEmpty {
+            if process.pid > 0 && active.pids.contains(process.pid) {
+                return true
+            }
+            if let parentPID = process.parentPID, parentPID > 0, active.pids.contains(parentPID) {
+                return true
+            }
+            for prefix in active.appPrefixes where prefix.lowercased().hasSuffix("/pine.app/") {
+                if process.path.hasPrefix(prefix) {
+                    return true
+                }
+                if let responsible = process.responsiblePath, responsible.hasPrefix(prefix) {
+                    return true
+                }
+            }
         }
         return false
     }
@@ -866,5 +891,69 @@ public struct DomainBlocklistIndex: Sendable {
             if !ok { return false }
         }
         return !domain.contains("..")
+    }
+}
+
+/// Circuit breaker for Pine's SSE decision agent in `smart_guard` / `ask_pine` modes.
+///
+/// Even when Pine's SSE socket stays open, the agent behind it can be dead (expired OAuth
+/// token, hung model, stalled turn). Without a breaker, every suspicious flow (including
+/// DNS queries) pauses for 8–25s and times out in an endless loop.
+///
+/// After `failureThreshold` consecutive paused-flow timeouts with zero agent decisions,
+/// the breaker opens for `baseCooldownSeconds` (exponentially backing off up to
+/// `maxCooldownSeconds` on repeated silent probes). While open, pausing is bypassed
+/// (failing open with warning logs) so the Mac stays usable. Any real decision from the
+/// agent immediately closes the breaker and resets backoff.
+public struct AgentHealthCircuitBreaker: Sendable, Equatable {
+    public let failureThreshold: Int
+    public let baseCooldownSeconds: TimeInterval
+    public let maxCooldownSeconds: TimeInterval
+
+    public private(set) var consecutiveTimeouts: Int = 0
+    public private(set) var tripCount: Int = 0
+    public private(set) var openUntil: Date?
+
+    public init(
+        failureThreshold: Int = 2,
+        baseCooldownSeconds: TimeInterval = 60,
+        maxCooldownSeconds: TimeInterval = 300
+    ) {
+        self.failureThreshold = max(1, failureThreshold)
+        self.baseCooldownSeconds = max(1, baseCooldownSeconds)
+        self.maxCooldownSeconds = max(baseCooldownSeconds, maxCooldownSeconds)
+    }
+
+    public func isOpen(at now: Date = Date()) -> Bool {
+        guard let openUntil else { return false }
+        return now < openUntil
+    }
+
+    /// Records a paused-flow timeout. Returns true when this timeout opens (or re-opens) the breaker.
+    @discardableResult
+    public mutating func recordTimeout(at now: Date = Date()) -> Bool {
+        consecutiveTimeouts += 1
+        // After an initial trip, a single timed-out probe after cooldown re-opens immediately with backoff.
+        let threshold = tripCount > 0 ? 1 : failureThreshold
+        guard consecutiveTimeouts >= threshold else { return false }
+        let cooldown = min(baseCooldownSeconds * pow(2.0, Double(tripCount)), maxCooldownSeconds)
+        tripCount += 1
+        consecutiveTimeouts = 0
+        openUntil = now.addingTimeInterval(cooldown)
+        return true
+    }
+
+    /// Records a real decision (or rule update) from the agent, immediately closing the breaker.
+    public mutating func recordAgentResponse() {
+        consecutiveTimeouts = 0
+        tripCount = 0
+        openUntil = nil
+    }
+
+    /// Resets state (e.g. when the SSE agent disconnects or reconnects cleanly).
+    public mutating func reset() {
+        consecutiveTimeouts = 0
+        tripCount = 0
+        openUntil = nil
     }
 }

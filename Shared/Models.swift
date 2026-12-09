@@ -56,6 +56,22 @@ public enum DNSUpstreamMode: String, Codable, CaseIterable, Sendable {
     case system
 }
 
+/// Kernel-verified identity of an active, Bearer-authenticated Pine client
+/// connected to Snatch's localhost MCP/SSE server.
+public struct ControlPlaneIdentity: Codable, Equatable, Sendable {
+    /// PIDs of currently connected authenticated Pine client processes (e.g. Pine's daemon).
+    public var pids: [Int32]
+    /// Enclosing `Pine.app/` bundle prefixes of those authenticated clients (e.g. dev builds).
+    public var appPrefixes: [String]
+
+    public init(pids: [Int32] = [], appPrefixes: [String] = []) {
+        self.pids = pids
+        self.appPrefixes = appPrefixes
+    }
+
+    public var isEmpty: Bool { pids.isEmpty && appPrefixes.isEmpty }
+}
+
 public struct ProcessIdentity: Codable, Equatable, Hashable, Sendable {
     public var pid: Int32
     public var path: String

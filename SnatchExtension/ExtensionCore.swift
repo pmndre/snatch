@@ -51,6 +51,8 @@ final class ExtensionCore: NSObject, NSXPCListenerDelegate, SnatchExtensionXPCPr
     private var subscribedBlocklist = DomainBlocklistIndex()
     private var stats = ExtensionStats()
     private var agentConnected = false
+    private var controlPlane = ControlPlaneIdentity()
+    private var agentBreaker = AgentHealthCircuitBreaker()
 
     private var dnsCache: [String: DNSCacheEntry] = [:]
     private var recentConnections = RingBuffer<ConnectionEvent>(capacity: SharedConstants.maxConnectionLogEntries)
@@ -109,6 +111,8 @@ final class ExtensionCore: NSObject, NSXPCListenerDelegate, SnatchExtensionXPCPr
                 if self?.hostConnection === newConnection {
                     self?.hostConnection = nil
                     self?.agentConnected = false
+                    self?.controlPlane = ControlPlaneIdentity()
+                    self?.agentBreaker.reset()
                     self?.releaseAllPendingLocked(action: .allow, reason: "host_disconnected")
                     self?.logger.info("Host app XPC connection invalidated")
                 }
@@ -168,6 +172,9 @@ final class ExtensionCore: NSObject, NSXPCListenerDelegate, SnatchExtensionXPCPr
                 guard let self else { reply(false); return }
                 self.rules = decoded
                 self.compiledRules = compiled
+                if self.agentConnected {
+                    self.agentBreaker.recordAgentResponse()
+                }
                 self.reevaluatePendingLocked()
                 self.logger.info("Updated rule table (\(decoded.count) rules, \(compiled.count) enabled)")
                 reply(true)
@@ -195,11 +202,31 @@ final class ExtensionCore: NSObject, NSXPCListenerDelegate, SnatchExtensionXPCPr
         stateQueue.async { [weak self] in
             guard let self else { reply(false); return }
             self.agentConnected = connected
-            if !connected && self.config.mode != .askUser {
-                self.releaseAllPendingLocked(action: .allow, reason: "agent_disconnected")
+            self.agentBreaker.reset()
+            if !connected {
+                self.controlPlane = ControlPlaneIdentity()
+                if self.config.mode != .askUser {
+                    self.releaseAllPendingLocked(action: .allow, reason: "agent_disconnected")
+                }
             }
             self.logger.info("Pine SSE agent connected: \(connected)")
             reply(true)
+        }
+    }
+
+    func setControlPlaneIdentity(_ jsonData: Data, reply: @escaping (Bool) -> Void) {
+        do {
+            let decoded = try JSONCodec.makeDecoder().decode(ControlPlaneIdentity.self, from: jsonData)
+            stateQueue.async { [weak self] in
+                guard let self else { reply(false); return }
+                self.controlPlane = decoded
+                self.reevaluatePendingLocked()
+                self.logger.info("Updated authenticated Pine control plane (pids=\(decoded.pids.count), bundles=\(decoded.appPrefixes.count))")
+                reply(true)
+            }
+        } catch {
+            logger.error("Failed to decode ControlPlaneIdentity: \(error.localizedDescription, privacy: .public)")
+            reply(false)
         }
     }
 
@@ -207,6 +234,7 @@ final class ExtensionCore: NSObject, NSXPCListenerDelegate, SnatchExtensionXPCPr
         do {
             let decision = try JSONCodec.makeDecoder().decode(FlowDecision.self, from: jsonData)
             stateQueue.async { [weak self] in
+                self?.agentBreaker.recordAgentResponse()
                 let ok = self?.resolvePendingLocked(
                     id: decision.pendingID,
                     action: decision.action,
@@ -272,8 +300,11 @@ final class ExtensionCore: NSObject, NSXPCListenerDelegate, SnatchExtensionXPCPr
 
     // MARK: - Provider State & Rule Access
 
-    func currentPolicyState() -> (SnatchConfig, CompiledRuleTable, Bool, Bool) {
-        stateQueue.sync { (config, compiledRules, agentConnected, hostConnection != nil) }
+    func currentPolicyState() -> (SnatchConfig, CompiledRuleTable, Bool, Bool, ControlPlaneIdentity) {
+        stateQueue.sync {
+            let effectiveAgentConnected = agentConnected && !agentBreaker.isOpen()
+            return (config, compiledRules, effectiveAgentConnected, hostConnection != nil, controlPlane)
+        }
     }
 
     func currentDNSConfig() -> DNSConfig {
@@ -491,7 +522,8 @@ final class ExtensionCore: NSObject, NSXPCListenerDelegate, SnatchExtensionXPCPr
                 remotePort: group.pending.remotePort,
                 networkProtocol: group.pending.networkProtocol,
                 compiledRules: compiledRules,
-                config: config
+                config: config,
+                activeControlPlane: controlPlane
             ) {
                 _ = resolvePendingLocked(id: id, action: eval.action, reason: eval.reason, timedOut: false)
             }
@@ -569,6 +601,14 @@ final class ExtensionCore: NSObject, NSXPCListenerDelegate, SnatchExtensionXPCPr
         )
         appendConnectionLocked(event)
         hostProxy()?.didResolvePendingFlow(id, action: eventAction, reason: reason)
+
+        if timedOut && agentConnected && (config.mode == .smartGuard || config.mode == .askPine) {
+            if agentBreaker.recordTimeout() {
+                let until = agentBreaker.openUntil?.timeIntervalSinceNow ?? 0
+                logger.warning("Pine agent unresponsive after consecutive timeouts; opening fail-open circuit breaker for \(Int(max(1, until)))s")
+                releaseAllPendingLocked(action: .allow, reason: "agent_unresponsive_circuit_open")
+            }
+        }
         return true
     }
 

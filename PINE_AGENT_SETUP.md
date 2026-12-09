@@ -19,7 +19,7 @@ If no Pine SSE client is connected, Snatch automatically fails open so your Mac 
 
 - **Agent ID:** `snatch`
 - **Role:** Autonomous macOS application firewall & encrypted DNS guardian controlling Snatch (`/Applications/Snatch.app`) via MCP and SSE events.
-- **Recommended model:** Fast general model.
+- **Recommended model:** Fast local model (e.g. `local/qwen4-35b`) so firewall decisions never depend on cloud connectivity, or a fast general model.
 
 ## 2. Connect Snatch MCP Server (Never Read the Token Yourself)
 
@@ -41,6 +41,7 @@ pbcopy < ~/.config/snatch/token
   - `secrets`: `["SNATCH_TOKEN"]`
   - `description`: `"Controls the Snatch macOS application firewall and encrypted DNS proxy."`
   - `scope`: `"agent"`
+  - `approve`: `"never"` *(always allow / no approval prompts even after untrusted `snatch_alerts` events — required so `snatch_decide_batch` doesn't stall past Snatch's pause window; Snatch enforces its own hard guardrails)*
 
 ## 3. Subscribe to Events (`stream` / SSE)
 

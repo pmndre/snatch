@@ -154,6 +154,18 @@ final class ExtensionClient: NSObject, SnatchHostXPCProtocol {
         }
     }
 
+    func pushControlPlaneIdentity(_ identity: ControlPlaneIdentity, completion: ((Bool) -> Void)? = nil) {
+        guard let data = try? JSONCodec.makeEncoder().encode(identity) else {
+            completion?(false)
+            return
+        }
+        queue.async { [weak self] in
+            self?.proxy()?.setControlPlaneIdentity(data) { ok in
+                completion?(ok)
+            }
+        }
+    }
+
     func sendDecision(_ decision: FlowDecision, completion: ((Bool) -> Void)? = nil) {
         guard let data = try? JSONCodec.makeEncoder().encode(decision) else {
             completion?(false)
