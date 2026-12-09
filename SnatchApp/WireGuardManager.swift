@@ -93,13 +93,26 @@ final class WireGuardManager: ObservableObject {
     func statusDictionary() -> [String: Any] {
         let discovered = discoverProfiles()
         let active = detectActiveProfile(among: discovered)
-        return [
-            "available": !discovered.isEmpty && wgQuickPath != nil,
+        let available = !discovered.isEmpty && wgQuickPath != nil
+        var dict: [String: Any] = [
+            "available": available,
             "connected": active != nil,
             "active_profile": active as Any,
             "profiles": discovered.map(\.name),
-            "wg_quick_path": wgQuickPath as Any
+            "wg_quick_path": wgQuickPath as Any,
+            "config_directories": Self.configDirectories
         ]
+        if !available {
+            let helperPath = Bundle.main.url(forResource: "patch-mullvad-wg", withExtension: "py")?.path
+                ?? "/Applications/Snatch.app/Contents/Resources/patch-mullvad-wg.py"
+            dict["setup"] = [
+                "install_command": "brew install wireguard-tools",
+                "config_directories": Self.configDirectories,
+                "helper_script": helperPath,
+                "notes": "Put a standard WireGuard .conf (mode 0600) in one of config_directories and strip any DNS = line (or run helper_script) so Snatch's encrypted DNS and Tailscale MagicDNS keep working. Don't print private keys and don't add passwordless sudoers rules for wg-quick; the user toggles VPN from Snatch's menu bar."
+            ]
+        }
+        return dict
     }
 
     /// Automatically connects the preferred (or first) WireGuard profile on launch if not already active.

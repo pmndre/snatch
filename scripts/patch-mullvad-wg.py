@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Prepare a Mullvad WireGuard .conf for macOS wg-quick alongside Tailscale + Snatch.
+"""Prepare a WireGuard (e.g. Mullvad) .conf for macOS wg-quick alongside Tailscale + Snatch.
 
 - Keeps AllowedIPs = 0.0.0.0/0, ::/0 so wg-quick automatically maintains the
-  direct gateway route to the Mullvad endpoint across Wi-Fi switches while
+  direct gateway route to the VPN endpoint across Wi-Fi switches while
   more-specific Tailscale (100.64.0.0/10) and LAN routes stay direct.
-- Omits DNS so Tailscale MagicDNS (tail784ebe.ts.net) stays intact and Snatch's
-  Encrypted DNS (DoH) tunnels all public DNS through Mullvad Zurich.
-- Never prints private keys. Writes mode 0600 to /opt/homebrew/etc/wireguard/mullvad-zrh.conf.
+- Strips DNS lines so Tailscale MagicDNS stays intact and Snatch's Encrypted
+  DNS (DoH/DoT) tunnels public DNS through the WireGuard tunnel.
+- Never prints private keys. Writes mode 0600 into /opt/homebrew/etc/wireguard/.
 """
 
 import os
@@ -34,7 +34,12 @@ def main():
         raise SystemExit("Usage: patch-mullvad-wg.py <mullvad.conf|mullvad.zip> [output.conf]")
 
     src = Path(sys.argv[1]).expanduser()
-    dst = Path(sys.argv[2]).expanduser() if len(sys.argv) > 2 else Path("/opt/homebrew/etc/wireguard/mullvad-zrh.conf")
+    if len(sys.argv) > 2:
+        dst = Path(sys.argv[2]).expanduser()
+    else:
+        wg_dir = Path("/opt/homebrew/etc/wireguard") if Path("/opt/homebrew").exists() else Path("/usr/local/etc/wireguard")
+        default_name = "mullvad.conf" if src.suffix.lower() == ".zip" else f"{src.stem}.conf"
+        dst = wg_dir / default_name
 
     if not src.exists():
         raise SystemExit(f"File not found: {src}")

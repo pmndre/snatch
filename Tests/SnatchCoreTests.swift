@@ -237,6 +237,10 @@ final class SnatchCoreTests: XCTestCase {
         let initResult = try XCTUnwrap(initResp["result"] as? [String: Any])
         let serverInfo = try XCTUnwrap(initResult["serverInfo"] as? [String: Any])
         XCTAssertEqual(serverInfo["name"] as? String, "snatch")
+        let instructions = try XCTUnwrap(initResult["instructions"] as? String)
+        XCTAssertTrue(instructions.contains("brew install wireguard-tools"))
+        XCTAssertTrue(instructions.contains("patch-mullvad-wg.py"))
+        XCTAssertTrue(instructions.contains("import-littlesnitch.py"))
 
         let listReq = Data(#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#.utf8)
         let listRespData = try XCTUnwrap(handler.handleJSONRPC(listReq))

@@ -26,6 +26,10 @@ targets:
       - path: SnatchApp
       - path: scripts/snatch-mcp-stdio.py
         buildPhase: resources
+      - path: scripts/patch-mullvad-wg.py
+        buildPhase: resources
+      - path: scripts/import-littlesnitch.py
+        buildPhase: resources
       - path: SnatchApp/Resources/AppIcon.icns
         buildPhase: resources
     settings:

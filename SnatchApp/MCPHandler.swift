@@ -47,6 +47,7 @@ public final class MCPHandler {
 
         switch method {
         case "initialize":
+            let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.4.0"
             let result: [String: Any] = [
                 "protocolVersion": "2025-03-26",
                 "capabilities": [
@@ -56,8 +57,9 @@ public final class MCPHandler {
                 ],
                 "serverInfo": [
                     "name": "snatch",
-                    "version": "0.1.0"
-                ]
+                    "version": version
+                ],
+                "instructions": Self.serverInstructions()
             ]
             return encodeJSON(successResponse(id: id!, result: result))
 
@@ -558,7 +560,7 @@ public final class MCPHandler {
         ],
         [
             "name": "snatch_set_vpn",
-            "description": "Connect, disconnect, or switch a local WireGuard VPN profile (auto-discovered from standard wg-quick config directories).",
+            "description": "Connect, disconnect, or switch a local WireGuard VPN profile auto-discovered from /opt/homebrew/etc/wireguard, /usr/local/etc/wireguard, or /etc/wireguard. Requires wg-quick (`brew install wireguard-tools`); strip `DNS = ...` lines (or use the bundled patch-mullvad-wg.py helper) so Snatch DoH and Tailscale MagicDNS keep working. Fails closed without passwordless sudo (don't add sudoers for wg-quick; users toggle VPN from Snatch's menu bar).",
             "inputSchema": [
                 "type": "object",
                 "properties": [
@@ -585,4 +587,26 @@ public final class MCPHandler {
             "annotations": ["readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true]
         ]
     ]
+
+    public static func serverInstructions() -> String {
+        let wgHelper = Bundle.main.url(forResource: "patch-mullvad-wg", withExtension: "py")?.path
+            ?? "/Applications/Snatch.app/Contents/Resources/patch-mullvad-wg.py"
+        let lsHelper = Bundle.main.url(forResource: "import-littlesnitch", withExtension: "py")?.path
+            ?? "/Applications/Snatch.app/Contents/Resources/import-littlesnitch.py"
+        return """
+        Snatch controls a local macOS application firewall, encrypted DNS proxy, and optional WireGuard VPN.
+
+        WireGuard VPN setup (if the user asks):
+        1. Install wg-quick with `brew install wireguard-tools`.
+        2. Put a standard WireGuard .conf file (mode 0600) in `/opt/homebrew/etc/wireguard/`, `/usr/local/etc/wireguard/`, or `/etc/wireguard/`.
+        3. Remove any `DNS = ...` line from the .conf so Snatch's encrypted DoH/DoT proxy and Tailscale MagicDNS keep working. You can run the bundled helper `python3 \(wgHelper) <input.conf|zip> [output.conf]` to strip DNS, add PersistentKeepalive, and write mode 0600 without printing private keys.
+        4. Security: don't print WireGuard private keys, and don't add a passwordless sudoers rule for wg-quick (config files can run root PreUp/PostUp hooks). Have the user toggle the VPN in Snatch's menu bar, which prompts for Touch ID or admin password.
+
+        Little Snitch 6 import (if the user asks):
+        Export with `sudo littlesnitch export-model > /tmp/ls-model.json`, import with `python3 \(lsHelper) /tmp/ls-model.json`, remove `/tmp/ls-model.json`, and call `snatch_reload_rules`.
+
+        Real-time decisions:
+        Snatch pushes live `pending_batch` alerts over SSE at `http://127.0.0.1:47717/events`. If no SSE subscriber is connected, suggest `ask_user` mode for interactive desktop alerts.
+        """
+    }
 }
