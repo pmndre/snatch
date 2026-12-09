@@ -16,8 +16,11 @@ test: generate
 
 install: build
 	@echo "Installing Snatch.app to $(APP_DST) (macOS requires System Extension host apps in /Applications)..."
-	rm -rf "$(APP_DST)"
-	ditto "$(APP_SRC)" "$(APP_DST)"
+	rm -rf "$(APP_DST).staging" "$(APP_DST).old"
+	ditto "$(APP_SRC)" "$(APP_DST).staging"
+	@if [ -d "$(APP_DST)" ]; then mv "$(APP_DST)" "$(APP_DST).old"; fi
+	mv "$(APP_DST).staging" "$(APP_DST)"
+	rm -rf "$(APP_DST).old"
 	@echo "Installed: $(APP_DST)"
 
 run: install

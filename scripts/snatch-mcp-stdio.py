@@ -13,10 +13,16 @@ Token resolution order:
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.request
 
 MCP_URL = os.environ.get("SNATCH_MCP_URL", "http://127.0.0.1:47717/mcp")
+# Ride out Snatch.app restarts / System Extension reloads without failing MCP
+# initialize or tools/call (which would make clients like Pine drop the tool
+# until the next daemon restart).
+RETRY_WINDOW_SEC = float(os.environ.get("SNATCH_RETRY_WINDOW_SEC", "12.0"))
+RETRY_DELAYS = (0.2, 0.3, 0.5, 0.5, 1.0, 1.0, 1.5)
 
 
 def load_token() -> str:
@@ -52,16 +58,12 @@ def post_once(line: str, token: str):
         return 0, str(exc)
 
 
-def main() -> int:
-    token = load_token()
-    if not token:
-        sys.stderr.write("snatch-mcp-stdio: missing SNATCH_TOKEN and ~/.config/snatch/token\n")
-        return 1
-
-    for raw_line in sys.stdin:
-        line = raw_line.strip()
-        if not line:
-            continue
+def post_with_retry(line: str, token: str):
+    """Forward a JSON-RPC request, retrying transient transport/503 errors
+    while Snatch.app is restarting. Returns (status, body, token)."""
+    deadline = time.monotonic() + max(0.0, RETRY_WINDOW_SEC)
+    attempt = 0
+    while True:
         status, body = post_once(line, token)
         if status == 401:
             # The server may have regenerated its token (e.g. a rejected weak
@@ -72,6 +74,27 @@ def main() -> int:
             if refreshed and refreshed != token:
                 token = refreshed
                 status, body = post_once(line, token)
+        if status not in (0, 502, 503, 504):
+            return status, body, token
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return status, body, token
+        delay = RETRY_DELAYS[min(attempt, len(RETRY_DELAYS) - 1)]
+        time.sleep(min(delay, remaining))
+        attempt += 1
+
+
+def main() -> int:
+    token = load_token()
+    if not token:
+        sys.stderr.write("snatch-mcp-stdio: missing SNATCH_TOKEN and ~/.config/snatch/token\n")
+        return 1
+
+    for raw_line in sys.stdin:
+        line = raw_line.strip()
+        if not line:
+            continue
+        status, body, token = post_with_retry(line, token)
         if status == 200:
             if body:
                 sys.stdout.write(body + "\n")
@@ -80,10 +103,10 @@ def main() -> int:
             pass  # notification accepted, no response body (unchanged)
         else:
             # Terminal failure (HTTP error after the 401 retry, or transport
-            # error): surface it on stderr AND as a JSON-RPC error frame when
-            # the request carried an id, so the client fails fast instead of
-            # hanging until its own timeout. Notifications (no id) stay silent
-            # on stdout, per JSON-RPC.
+            # error after retry window): surface it on stderr AND as a JSON-RPC
+            # error frame when the request carried an id, so the client fails
+            # fast instead of hanging until its own timeout. Notifications
+            # (no id) stay silent on stdout, per JSON-RPC.
             if status == 0:
                 sys.stderr.write(f"snatch-mcp-stdio error: {body}\n")
             else:
