@@ -311,7 +311,7 @@ public struct DNSConfig: Codable, Equatable, Sendable {
         blocklist: [String] = [],
         allowlist: [String] = [],
         subscriptions: [DNSBlocklistSubscription] = DNSBlocklistSubscription.defaultSubscriptions,
-        bypassLocalDomains: [String] = ["local", "lan", "home.arpa", "internal", "localhost"]
+        bypassLocalDomains: [String] = ["local", "lan", "home.arpa", "internal", "localhost", "ts.net"]
     ) {
         self.enabled = enabled
         self.upstreamMode = upstreamMode
@@ -336,7 +336,7 @@ public struct DNSConfig: Codable, Equatable, Sendable {
         self.blocklist = try c.decodeIfPresent([String].self, forKey: .blocklist) ?? []
         self.allowlist = try c.decodeIfPresent([String].self, forKey: .allowlist) ?? []
         self.subscriptions = try c.decodeIfPresent([DNSBlocklistSubscription].self, forKey: .subscriptions) ?? DNSBlocklistSubscription.defaultSubscriptions
-        self.bypassLocalDomains = try c.decodeIfPresent([String].self, forKey: .bypassLocalDomains) ?? ["local", "lan", "home.arpa", "internal", "localhost"]
+        self.bypassLocalDomains = try c.decodeIfPresent([String].self, forKey: .bypassLocalDomains) ?? ["local", "lan", "home.arpa", "internal", "localhost", "ts.net"]
     }
 }
 

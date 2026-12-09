@@ -100,6 +100,16 @@ final class AppController: ObservableObject, SnatchControlDelegate {
             }
         }
 
+        extensionManager.onProviderEnabled = { [weak self] in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                self?.extensionClient.reconnectIfNeeded()
+            }
+            // One follow-up retry in case macOS took >0.6s to start the provider.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+                self?.extensionClient.reconnectIfNeeded()
+            }
+        }
+
         extensionClient.onConnectionStateChanged = { [weak self] connected in
             guard let self else { return }
             if self.xpcConnected != connected {
@@ -545,6 +555,8 @@ final class AppController: ObservableObject, SnatchControlDelegate {
         let tokenPath = ruleStore.configDirectory.appendingPathComponent("token").path
         let bridgePath = Bundle.main.url(forResource: "snatch-mcp-stdio", withExtension: "py")?.path
             ?? "/Applications/Snatch.app/Contents/Resources/snatch-mcp-stdio.py"
+        let wgHelperPath = Bundle.main.url(forResource: "patch-mullvad-wg", withExtension: "py")?.path
+            ?? "/Applications/Snatch.app/Contents/Resources/patch-mullvad-wg.py"
         return """
         Set yourself up as my macOS firewall & encrypted DNS guardian using Snatch (already installed and running locally in `smart_guard` mode).
 
@@ -599,7 +611,20 @@ final class AppController: ObservableObject, SnatchControlDelegate {
         3. For routine decisions handled autonomously, reply with `NO_REPLY` so you don't interrupt me.
         4. Never bypass or disable the firewall.
 
-        ## 6. Verify Connection
+        ## 6. WireGuard VPN + Tailscale Setup (when asked to set up VPN)
+        If I ask you to configure WireGuard (e.g. Mullvad) alongside Snatch and Tailscale:
+        1. Ensure `wireguard-tools` is installed (`brew install wireguard-tools`).
+        2. **Never read, open, or print any WireGuard `.conf` file or private key.** Instead, run Snatch's bundled helper script to prepare the downloaded `.conf` or `.zip` directly into `/opt/homebrew/etc/wireguard/<name>.conf` (mode `0600`):
+        ```bash
+        python3 "\(wgHelperPath)" ~/Downloads/<mullvad-config>.conf /opt/homebrew/etc/wireguard/<profile>.conf
+        ```
+        3. **Why this helper is required (do NOT hand-edit a raw Mullvad `.conf`):**
+           - **Strips `DNS =`:** Lets Snatch's Encrypted DNS (DoH/DoT) encrypt public DNS through the WireGuard tunnel while Snatch automatically passes through `*.ts.net` and Tailscale MagicDNS (`100.100.100.100` / `fd7a:115c:a1e0::53`).
+           - **Preserves `AllowedIPs = 0.0.0.0/0, ::/0` + adds `PersistentKeepalive = 25`:** Keeps full-tunnel routing while Tailscale's more-specific `100.64.0.0/10` and LAN routes stay direct.
+           - **Installs macOS `-ifscope` physical-interface route hooks (`PostUp`/`PreDown`):** `wg-quick`'s `0/1` & `128.0/1` split-default routes otherwise break `IP_BOUND_IF` sockets on `en0`, causing Tailscale's `IPNExtension` to fail with `network is unreachable` when starting while WireGuard is up. Snatch's VPN toggle also applies this `-ifscope` fix automatically for any profile toggled from the menu bar.
+        4. **Never add passwordless `sudoers` rules for `wg-quick`** (WireGuard configs support root `PreUp`/`PostUp` hooks). Tell me to toggle the VPN profile from Snatch's menu bar UI (which prompts via Touch ID / admin password).
+
+        ## 7. Verify Connection
         Once I approve and paste the token, call `snatch_status` and confirm `xpc_connected: true`, `filter_running: true`, `dns_proxy_running: true`, `sse_clients >= 1`, and `mode: "smart_guard"`.
         """
     }

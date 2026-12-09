@@ -99,7 +99,24 @@ Review `new_activity` silently: block obvious telemetry/tracker domains via `sna
 - Prefer `signing_id` + `team_id` and scoped domains over broad allow rules.
 ```
 
-## 7. Post-Setup Verification
+## 7. WireGuard VPN + Tailscale Setup
+
+When configuring WireGuard (e.g. Mullvad) alongside Snatch and Tailscale:
+
+1. Install `wireguard-tools`: `brew install wireguard-tools`.
+2. **Never read, open, or print any WireGuard `.conf` or private key.** Prepare the downloaded `.conf` or `.zip` with Snatch's bundled helper script (writes mode `0600` into `/opt/homebrew/etc/wireguard/`):
+
+```bash
+python3 /Applications/Snatch.app/Contents/Resources/patch-mullvad-wg.py ~/Downloads/<mullvad-config>.conf /opt/homebrew/etc/wireguard/<profile>.conf
+```
+
+3. **Why the helper matters:**
+   - **Strips `DNS =`** so Snatch's Encrypted DNS (DoH/DoT) tunnels public DNS over WireGuard while Snatch automatically passes through `*.ts.net` and Tailscale MagicDNS (`100.100.100.100` / `fd7a:115c:a1e0::53`).
+   - **Keeps `AllowedIPs = 0.0.0.0/0, ::/0` and adds `PersistentKeepalive = 25`** so full-tunnel traffic goes through WireGuard while Tailscale (`100.64.0.0/10`) and LAN routes stay direct.
+   - **Adds macOS `-ifscope` physical-interface route hooks (`PostUp`/`PreDown`)** so `wg-quick`'s `0/1` & `128.0/1` split-default routes don't break `IP_BOUND_IF` sockets used by Tailscale's `IPNExtension`. Snatch's own menu bar VPN toggle also applies this `-ifscope` fix automatically for all profiles.
+4. **Never add passwordless `sudoers` rules for `wg-quick`** (configs can execute root `PreUp`/`PostUp` commands). Toggle VPN from Snatch's menu bar UI (Touch ID / admin password).
+
+## 8. Post-Setup Verification
 
 1. Call `snatch_status` and confirm `xpc_connected: true`, `filter_running: true`, `dns_proxy_running: true`, `sse_clients >= 1`.
 2. Set mode to `smart_guard` via `snatch_set_mode("smart_guard")`.

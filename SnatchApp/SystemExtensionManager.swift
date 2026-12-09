@@ -32,6 +32,7 @@ final class SystemExtensionManager: NSObject, ObservableObject, OSSystemExtensio
     @Published var statusMessage: String = ""
 
     var onExtensionActivated: (() -> Void)?
+    var onProviderEnabled: (() -> Void)?
 
     var isRunningFromApplications: Bool {
         Bundle.main.bundlePath.hasPrefix("/Applications/")
@@ -153,6 +154,9 @@ final class SystemExtensionManager: NSObject, ObservableObject, OSSystemExtensio
                     } else {
                         self?.filterEnabled = manager.isEnabled
                         self?.statusMessage = ""
+                        if enabled {
+                            self?.onProviderEnabled?()
+                        }
                     }
                     completion?()
                 }
@@ -185,6 +189,9 @@ final class SystemExtensionManager: NSObject, ObservableObject, OSSystemExtensio
                     } else {
                         self?.dnsProxyEnabled = manager.isEnabled
                         self?.statusMessage = ""
+                        if enabled {
+                            self?.onProviderEnabled?()
+                        }
                     }
                 }
             }

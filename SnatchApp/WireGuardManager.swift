@@ -141,7 +141,7 @@ final class WireGuardManager: ObservableObject {
                 "install_command": "brew install wireguard-tools",
                 "config_directories": Self.configDirectories,
                 "helper_script": helperPath,
-                "notes": "Put a standard WireGuard .conf (mode 0600) in one of config_directories and strip any DNS = line (or run helper_script) so Snatch's encrypted DNS and Tailscale MagicDNS keep working. Don't print private keys and don't add passwordless sudoers rules for wg-quick; the user toggles VPN from Snatch's menu bar."
+                "notes": "Put a standard WireGuard .conf (mode 0600) in one of config_directories using helper_script (strips DNS = so Snatch DoH + Tailscale MagicDNS work, adds PersistentKeepalive = 25, and preserves macOS -ifscope physical routes so Tailscale stays reachable alongside wg-quick). Never read/print private keys and never add passwordless sudoers rules for wg-quick; the user toggles VPN from Snatch's menu bar."
             ]
         }
         return dict
@@ -329,6 +329,47 @@ final class WireGuardManager: ObservableObject {
         return name.unicodeScalars.allSatisfy { allowed.contains($0) }
     }
 
+    /// POSIX shell snippet (no double quotes or backslashes, safe inside AppleScript
+    /// `do shell script "..."`) that ensures an interface-scoped (`-ifscope`) default
+    /// route exists on the physical default interface after `wg-quick up`, or removes
+    /// it after `wg-quick down`.
+    ///
+    /// Why: `wg-quick` installs split-default routes (`0/1`, `128.0/1`, `::/1`, `8000::/1`)
+    /// onto its `utun` interface. On macOS, sockets bound to the physical interface via
+    /// `IP_BOUND_IF` (notably Tailscale's `IPNExtension`) fail with `ENETUNREACH` unless
+    /// the physical interface also has an `-ifscope <if>` default route. Regular unbound
+    /// traffic still routes 100% through WireGuard (`0/1` and `128.0/1`).
+    static func tailscaleIfscopeRouteCommand(action: String) -> String {
+        if action == "up" {
+            return [
+                "gw4=$(/sbin/route -n get -inet default 2>/dev/null | /usr/bin/awk '/gateway:/{print $2; exit}')",
+                "if4=$(/sbin/route -n get -inet default 2>/dev/null | /usr/bin/awk '/interface:/{print $2; exit}')",
+                "case $if4/$gw4 in /*|*/|utun*/*|lo*/*) ;; *) /sbin/route -q -n add -inet default $gw4 -ifscope $if4 2>/dev/null || /sbin/route -q -n change -inet default $gw4 -ifscope $if4 2>/dev/null || true ;; esac",
+                "gw6=$(/sbin/route -n get -inet6 default 2>/dev/null | /usr/bin/awk '/gateway:/{print $2; exit}')",
+                "if6=$(/sbin/route -n get -inet6 default 2>/dev/null | /usr/bin/awk '/interface:/{print $2; exit}')",
+                "case $if6/$gw6 in /*|*/|utun*/*|lo*/*) ;; *) /sbin/route -q -n add -inet6 default $gw6 -ifscope $if6 2>/dev/null || /sbin/route -q -n change -inet6 default $gw6 -ifscope $if6 2>/dev/null || true ;; esac"
+            ].joined(separator: "; ")
+        } else {
+            return [
+                "if4=$(/sbin/route -n get -inet default 2>/dev/null | /usr/bin/awk '/interface:/{print $2; exit}')",
+                "case $if4 in ''|utun*|lo*) ;; *) /sbin/route -q -n delete -inet default -ifscope $if4 2>/dev/null || true ;; esac",
+                "if6=$(/sbin/route -n get -inet6 default 2>/dev/null | /usr/bin/awk '/interface:/{print $2; exit}')",
+                "case $if6 in ''|utun*|lo*) ;; *) /sbin/route -q -n delete -inet6 default -ifscope $if6 2>/dev/null || true ;; esac"
+            ].joined(separator: "; ")
+        }
+    }
+
+    /// Best-effort non-interactive helper used only after `sudo -n wg-quick` succeeds.
+    /// Configs prepared with `patch-mullvad-wg.py` already run this in `PostUp`/`PreDown`.
+    private static func bestEffortIfscopeRouteNonInteractive(action: String) {
+        let cmd = tailscaleIfscopeRouteCommand(action: action)
+        _ = runProcess(
+            executable: "/usr/bin/sudo",
+            arguments: ["-n", "/bin/sh", "-c", cmd],
+            environment: ["PATH": Self.safePathEnv]
+        )
+    }
+
     // MARK: - Process Execution
 
     private func runWGQuick(_ wgQuick: String, action: String, profile: String, interactive: Bool) throws {
@@ -343,6 +384,7 @@ final class WireGuardManager: ObservableObject {
             environment: ["PATH": Self.safePathEnv]
         )
         if code == 0 {
+            Self.bestEffortIfscopeRouteNonInteractive(action: action)
             return
         }
 
@@ -359,8 +401,11 @@ final class WireGuardManager: ObservableObject {
             throw WireGuardError.sudoNotConfigured(wgQuick)
         }
 
-        // 2. Interactive UI fallback: macOS native administrator prompt (Touch ID / password)
-        let shellCmd = "PATH=\(Self.safePathEnv) \(wgQuick) \(action) \(profile)"
+        // 2. Interactive UI fallback: macOS native administrator prompt (Touch ID / password).
+        // Chain the -ifscope route helper inside the same privileged shell so Tailscale
+        // IPNExtension keeps physical-interface connectivity without a second admin prompt.
+        let routeFix = Self.tailscaleIfscopeRouteCommand(action: action)
+        let shellCmd = "PATH=\(Self.safePathEnv) \(wgQuick) \(action) \(profile) && (\(routeFix))"
         let script = "do shell script \"\(shellCmd)\" with administrator privileges"
         let (osaCode, osaOutput) = Self.runProcess(
             executable: "/usr/bin/osascript",
