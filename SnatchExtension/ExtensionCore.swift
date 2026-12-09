@@ -187,7 +187,7 @@ final class ExtensionCore: NSObject, NSXPCListenerDelegate, SnatchExtensionXPCPr
         stateQueue.async { [weak self] in
             guard let self else { reply(false); return }
             self.agentConnected = connected
-            if !connected {
+            if !connected && self.config.mode != .askUser {
                 self.releaseAllPendingLocked(action: .allow, reason: "agent_disconnected")
             }
             self.logger.info("Pine SSE agent connected: \(connected)")
@@ -242,8 +242,8 @@ final class ExtensionCore: NSObject, NSXPCListenerDelegate, SnatchExtensionXPCPr
 
     // MARK: - Provider State & Rule Access
 
-    func currentConfigAndRules() -> (SnatchConfig, [FirewallRule], Bool) {
-        stateQueue.sync { (config, rules, agentConnected) }
+    func currentConfigAndRules() -> (SnatchConfig, [FirewallRule], Bool, Bool) {
+        stateQueue.sync { (config, rules, agentConnected, hostConnection != nil) }
     }
 
     func currentDNSConfig() -> DNSConfig {
@@ -329,7 +329,8 @@ final class ExtensionCore: NSObject, NSXPCListenerDelegate, SnatchExtensionXPCPr
         remoteHostname: String?,
         hostnameSource: String?,
         remotePort: UInt16,
-        networkProtocol: String
+        networkProtocol: String,
+        suspicionReason: String? = nil
     ) {
         let processKey = process.stableKey
         let targetKey = remoteHostname ?? remoteIP
@@ -383,11 +384,14 @@ final class ExtensionCore: NSObject, NSXPCListenerDelegate, SnatchExtensionXPCPr
             }
 
             self.stats.totalPaused += 1
+            let isInteractiveUser = (self.config.mode == .askUser)
             let timeout: Double
             if networkProtocol.lowercased() == "udp" {
-                timeout = min(max(2.0, self.config.udpTimeoutSeconds), 9.0)
+                let desired = isInteractiveUser ? max(12.0, self.config.udpTimeoutSeconds) : self.config.udpTimeoutSeconds
+                timeout = min(max(2.0, desired), isInteractiveUser ? 18.0 : 9.0)
             } else {
-                timeout = min(max(5.0, self.config.tcpTimeoutSeconds), 120.0)
+                let desired = isInteractiveUser ? max(45.0, self.config.tcpTimeoutSeconds) : self.config.tcpTimeoutSeconds
+                timeout = min(max(5.0, desired), 120.0)
             }
 
             let now = Date()
@@ -406,7 +410,8 @@ final class ExtensionCore: NSObject, NSXPCListenerDelegate, SnatchExtensionXPCPr
                 remotePort: remotePort,
                 networkProtocol: networkProtocol,
                 direction: "outbound",
-                flowCount: 1
+                flowCount: 1,
+                suspicionReason: suspicionReason
             )
 
             let group = PendingGroup(pending: pending, groupKey: groupKey, processKey: processKey, firstFlow: item)

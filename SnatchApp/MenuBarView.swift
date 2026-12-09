@@ -230,6 +230,7 @@ struct MenuBarView: View {
 
     private static let modeOptions: [ModeOption] = [
         ModeOption(mode: .smartGuard, label: "Smart"),
+        ModeOption(mode: .askUser, label: "Ask Me"),
         ModeOption(mode: .askPine, label: "Ask All"),
         ModeOption(mode: .silentAllow, label: "Silent"),
         ModeOption(mode: .allowAll, label: "Bypass")
@@ -261,6 +262,8 @@ struct MenuBarView: View {
         switch mode {
         case .smartGuard:
             return "Signed apps flow quietly; suspicious traffic pauses for Pine."
+        case .askUser:
+            return "Signed apps flow quietly; suspicious traffic pops up a desktop alert for you."
         case .askPine:
             return "Every unknown outbound connection pauses for Pine."
         case .silentAllow:
@@ -695,7 +698,9 @@ struct MenuBarView: View {
     }
 
     private var pineStatusText: String {
-        if controller.sseClientCount == 0 { return "Not connected" }
+        if controller.sseClientCount == 0 {
+            return controller.config.mode == .askUser ? "Optional · Ask Me active" : "Not connected"
+        }
         if controller.sseClientCount == 1 { return "Connected (1 stream)" }
         return "Connected (\(controller.sseClientCount) streams)"
     }

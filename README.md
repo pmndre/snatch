@@ -20,6 +20,16 @@ Most Mac firewalls pop up alerts all day asking you to click Allow or Deny. Snat
 
 Snatch checks every outgoing connection in microseconds. You can match rules by app identity (code-signing ID, Apple Team ID, or file path/prefix) and destination (domain, wildcard, IP, CIDR range, port, or protocol). Even when an app connects by IP, Snatch peeks at encrypted HTTPS handshakes (TLS ClientHello SNI) and HTTP `Host` headers to see the domain. It also inspects command-line arguments (`KERN_PROCARGS2`) so it can tell scripts apart.
 
+### Standalone mode (Ask Me)
+
+Don't use Pine? Switch to **Ask Me** (`ask_user`) right from the menu bar.
+
+It runs the exact same 3-tier Smart Guard filter, so signed apps stay quiet while suspicious routes pop up in a floating desktop alert for you, Little Snitch style. Each alert shows the app, signing status, parent process, full command line, and target host. Pick a scope (`This Host`, `*.domain`, or `Any Host`), choose a duration (`Once`, `Until Quit`, or `Forever`), and hit **Allow** or **Deny**. No AI agent needed.
+
+<p align="center">
+  <img src="docs/images/alert.png" alt="Snatch floating connection alert in Ask Me mode" width="410">
+</p>
+
 ### Encrypted DNS and blocklists
 
 Every time an app opens a website, DNS turns the domain name into an IP address. Standard DNS sends those lookups in plain text. Snatch encrypts them system-wide using DNS-over-HTTPS (DoH, RFC 8484, defaulting to the Swiss nonprofit Quad9 at `9.9.9.9`) or DNS-over-TLS (DoT, TLS:853).
@@ -136,7 +146,7 @@ Every tool includes MCP `annotations` (`readOnlyHint`, `destructiveHint`, `idemp
 | `snatch_dns_block` | Write | Block or unblock a domain (`exact` or `*.wildcard`); unblocking also allowlists it over subscribed lists |
 | `snatch_dns_subscriptions` | Write | List, enable, disable, add, remove, or refresh DNS blocklists (HaGeZi, OISD, custom HTTPS lists) |
 | `snatch_set_dns_upstream` | Write | Switch encrypted DNS upstream (`doh`, `dot`, or `system`) |
-| `snatch_set_mode` | Write | Switch firewall mode (`smart_guard`, `ask_pine`, `silent_allow`, `silent_deny`) |
+| `snatch_set_mode` | Write | Switch firewall mode (`smart_guard`, `ask_user`, `ask_pine`, `silent_deny`; bypass modes are UI-only) |
 | `snatch_reload_rules` | Write | Hot-reload `config.json` and `rules.json` from `~/.config/snatch/` |
 | `snatch_set_vpn` | Write | Connect, disconnect, or switch a detected WireGuard VPN profile (`{enabled, profile?}`) |
 

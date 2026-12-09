@@ -273,7 +273,7 @@ public final class MCPHandler {
 
             case "snatch_set_mode":
                 guard let modeStr = args["mode"] as? String, let mode = FirewallMode(rawValue: modeStr) else {
-                    return toolError("Invalid 'mode' (must be 'smart_guard', 'ask_pine', or 'silent_deny')")
+                    return toolError("Invalid 'mode' (must be 'smart_guard', 'ask_user', 'ask_pine', or 'silent_deny')")
                 }
                 let updated = try delegate.mcpSetMode(mode)
                 return toolEncodable(["mode": updated.mode.rawValue])
@@ -540,11 +540,11 @@ public final class MCPHandler {
         ],
         [
             "name": "snatch_set_mode",
-            "description": "Switch firewall mode: 'smart_guard' (recommended 3-tier: allow signed apps + async audit, pause only suspicious flows), 'ask_pine' (pause all unknown), or 'silent_deny'. Bypass modes ('silent_allow', 'allow_all') are UI-only and rejected here.",
+            "description": "Switch firewall mode: 'smart_guard' (recommended 3-tier: allow signed apps + async audit, pause suspicious flows for Pine), 'ask_user' (standalone Little Snitch–style alerts for the user on suspicious flows), 'ask_pine' (pause all unknown for Pine), or 'silent_deny'. Bypass modes ('silent_allow', 'allow_all') are UI-only and rejected here.",
             "inputSchema": [
                 "type": "object",
                 "properties": [
-                    "mode": ["type": "string", "enum": ["smart_guard", "ask_pine", "silent_deny"]]
+                    "mode": ["type": "string", "enum": ["smart_guard", "ask_user", "ask_pine", "silent_deny"]]
                 ],
                 "required": ["mode"]
             ],

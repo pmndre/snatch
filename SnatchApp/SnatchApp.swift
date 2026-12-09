@@ -37,6 +37,7 @@ final class AppController: ObservableObject, SnatchControlDelegate {
     private var auditDigestTimer: Timer?
     private var refreshTimer: Timer?
     private var cancellables = Set<AnyCancellable>()
+    private var alertCoordinator: ConnectionAlertCoordinator?
 
     init() {
         let store = RuleStore()
@@ -83,6 +84,7 @@ final class AppController: ObservableObject, SnatchControlDelegate {
         self.launchAtLogin = (SMAppService.mainApp.status == .enabled)
 
         wireCallbacks()
+        self.alertCoordinator = ConnectionAlertCoordinator(controller: self)
         startServices()
     }
 
@@ -112,29 +114,33 @@ final class AppController: ObservableObject, SnatchControlDelegate {
 
         extensionClient.onPendingFlowReceived = { [weak self] pending in
             guard let self else { return }
-            self.stateLock.lock()
-            if !self.pendingFlows.contains(where: { $0.id == pending.id }) {
-                self.pendingFlows.append(pending)
+            DispatchQueue.main.async {
+                self.stateLock.lock()
+                if !self.pendingFlows.contains(where: { $0.id == pending.id }) {
+                    self.pendingFlows.append(pending)
+                }
+                self.stateLock.unlock()
+                self.schedulePendingBatchBroadcast()
             }
-            self.stateLock.unlock()
-            self.schedulePendingBatchBroadcast()
         }
 
         extensionClient.onPendingFlowResolved = { [weak self] pendingID, action, reason in
             guard let self else { return }
-            self.stateLock.lock()
-            self.pendingFlows.removeAll { $0.id == pendingID }
-            self.stateLock.unlock()
-            struct ResolvedPayload: Encodable {
-                let id: String
-                let action: String
-                let reason: String
+            DispatchQueue.main.async {
+                self.stateLock.lock()
+                self.pendingFlows.removeAll { $0.id == pendingID }
+                self.stateLock.unlock()
+                struct ResolvedPayload: Encodable {
+                    let id: String
+                    let action: String
+                    let reason: String
+                }
+                self.httpServer.broadcastEvent(
+                    name: "flow_resolved",
+                    id: pendingID,
+                    payload: ResolvedPayload(id: pendingID, action: action, reason: reason)
+                )
             }
-            self.httpServer.broadcastEvent(
-                name: "flow_resolved",
-                id: pendingID,
-                payload: ResolvedPayload(id: pendingID, action: action, reason: reason)
-            )
         }
 
         extensionClient.onConnectionRecorded = { [weak self] event in
@@ -409,13 +415,19 @@ final class AppController: ObservableObject, SnatchControlDelegate {
         launchAtLogin = (SMAppService.mainApp.status == .enabled)
     }
 
-    func decideFromUI(pending: PendingFlow, action: RuleAction, remember: RulePersistence) {
+    func decideFromUI(
+        pending: PendingFlow,
+        action: RuleAction,
+        remember: RulePersistence,
+        hostScope: HostScope = .exact,
+        portScope: PortScope = .exact
+    ) {
         let decision = FlowDecision(
             pendingID: pending.id,
             action: action,
             remember: remember,
-            hostScope: .exact,
-            portScope: .exact,
+            hostScope: hostScope,
+            portScope: portScope,
             reason: "user_ui",
             decidedBy: "user"
         )

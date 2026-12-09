@@ -3,6 +3,8 @@ import Foundation
 public enum FirewallMode: String, Codable, CaseIterable, Sendable {
     /// 3-tier mode: fast-path known/Apple/LAN, silent-allow + async audit for signed apps, pause & ask Pine only for suspicious flows.
     case smartGuard = "smart_guard"
+    /// 3-tier standalone mode (no Pine required): same Smart Guard classifier, but hands suspicious flows down to a floating Little Snitch–style user alert.
+    case askUser = "ask_user"
     case askPine = "ask_pine"
     case silentAllow = "silent_allow"
     case silentDeny = "silent_deny"
@@ -12,6 +14,7 @@ public enum FirewallMode: String, Codable, CaseIterable, Sendable {
     public var displayName: String {
         switch self {
         case .smartGuard: return "Smart Guard"
+        case .askUser: return "Ask Me"
         case .askPine: return "Ask Pine (All)"
         case .silentAllow: return "Silent Allow"
         case .silentDeny: return "Silent Deny"
@@ -381,6 +384,7 @@ public struct PendingFlow: Codable, Equatable, Identifiable, Sendable {
     public var direction: String
     public var flowCount: Int
     public var additionalTargets: [String]?
+    public var suspicionReason: String?
 
     public init(
         id: String,
@@ -394,7 +398,8 @@ public struct PendingFlow: Codable, Equatable, Identifiable, Sendable {
         networkProtocol: String,
         direction: String = "outbound",
         flowCount: Int = 1,
-        additionalTargets: [String]? = nil
+        additionalTargets: [String]? = nil,
+        suspicionReason: String? = nil
     ) {
         self.id = id
         self.createdAt = createdAt
@@ -408,6 +413,7 @@ public struct PendingFlow: Codable, Equatable, Identifiable, Sendable {
         self.direction = direction
         self.flowCount = flowCount
         self.additionalTargets = additionalTargets
+        self.suspicionReason = suspicionReason
     }
 
     public var displayTarget: String {

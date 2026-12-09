@@ -879,4 +879,31 @@ final class SnatchCoreTests: XCTestCase {
         _ = try callBatch(SharedConstants.maxDecideBatchItems)
         XCTAssertEqual(stub.batchCount, SharedConstants.maxDecideBatchItems)
     }
+
+    func testAskUserModeAndPendingSuspicionReason() throws {
+        XCTAssertEqual(FirewallMode(rawValue: "ask_user"), .askUser)
+        XCTAssertEqual(FirewallMode.askUser.displayName, "Ask Me")
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("snatch-test-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = RuleStore(directory: dir)
+        let updated = try store.setMode(.askUser, viaMCP: true)
+        XCTAssertEqual(updated.mode, .askUser)
+
+        let flow = PendingFlow(
+            id: "flow-1234",
+            expiresAt: Date().addingTimeInterval(45),
+            process: ProcessIdentity(pid: 99, path: "/usr/bin/curl", name: "curl", isAdHocSigned: true),
+            remoteIP: "93.184.216.34",
+            remoteHostname: "example.com",
+            hostnameSource: "tls_sni",
+            remotePort: 443,
+            networkProtocol: "tcp",
+            suspicionReason: "script_or_shell"
+        )
+        let data = try JSONCodec.makeEncoder().encode(flow)
+        let decoded = try JSONCodec.makeDecoder().decode(PendingFlow.self, from: data)
+        XCTAssertEqual(decoded.suspicionReason, "script_or_shell")
+        XCTAssertEqual(decoded.displayTarget, "example.com:443")
+    }
 }

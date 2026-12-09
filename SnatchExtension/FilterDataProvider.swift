@@ -87,7 +87,7 @@ final class FilterDataProvider: NEFilterDataProvider {
             hostnameSource = "dns_cache"
         }
 
-        let (config, rules, agentConnected) = ExtensionCore.shared.currentConfigAndRules()
+        let (config, rules, agentConnected, hostConnected) = ExtensionCore.shared.currentConfigAndRules()
 
         let isTCP = socketFlow.socketProtocol == IPPROTO_TCP
         let needsPeek = RuleEngine.needsHostnamePeek(
@@ -177,6 +177,7 @@ final class FilterDataProvider: NEFilterDataProvider {
             flow: socketFlow,
             mode: config.mode,
             agentConnected: agentConnected,
+            hostConnected: hostConnected,
             process: process,
             remoteIP: remoteIP,
             remoteHostname: hostname,
@@ -286,7 +287,7 @@ final class FilterDataProvider: NEFilterDataProvider {
         hostnameSource: String?,
         allowPause: Bool
     ) -> NEFilterDataVerdict {
-        let (config, rules, agentConnected) = ExtensionCore.shared.currentConfigAndRules()
+        let (config, rules, agentConnected, hostConnected) = ExtensionCore.shared.currentConfigAndRules()
 
         if let eval = RuleEngine.evaluate(
             process: ctx.process,
@@ -380,7 +381,8 @@ final class FilterDataProvider: NEFilterDataProvider {
                     remoteHostname: hostname,
                     hostnameSource: hostnameSource,
                     remotePort: ctx.remotePort,
-                    networkProtocol: ctx.networkProtocol
+                    networkProtocol: ctx.networkProtocol,
+                    suspicionReason: risk
                 )
                 return .pause()
             } else {
@@ -393,6 +395,66 @@ final class FilterDataProvider: NEFilterDataProvider {
                     networkProtocol: ctx.networkProtocol,
                     action: "allowed",
                     reason: "smart_guard_tier2_audit"
+                ))
+                return .allow()
+            }
+
+        case .askUser:
+            if let risk = RuleEngine.smartGuardSuspicionReason(
+                process: ctx.process,
+                remoteIP: ctx.remoteIP,
+                remoteHostname: hostname,
+                remotePort: ctx.remotePort
+            ) {
+                guard hostConnected else {
+                    ExtensionCore.shared.recordConnection(ConnectionEvent(
+                        process: ctx.process,
+                        remoteIP: ctx.remoteIP,
+                        remoteHostname: hostname,
+                        hostnameSource: hostnameSource,
+                        remotePort: ctx.remotePort,
+                        networkProtocol: ctx.networkProtocol,
+                        action: "allowed",
+                        reason: "ask_user_no_host:\(risk)"
+                    ))
+                    return .allow()
+                }
+                guard allowPause else {
+                    ExtensionCore.shared.recordConnection(ConnectionEvent(
+                        process: ctx.process,
+                        remoteIP: ctx.remoteIP,
+                        remoteHostname: hostname,
+                        hostnameSource: hostnameSource,
+                        remotePort: ctx.remotePort,
+                        networkProtocol: ctx.networkProtocol,
+                        action: "denied",
+                        reason: "peek_incomplete:\(risk)"
+                    ))
+                    return .drop()
+                }
+                ExtensionCore.shared.enqueuePausedFlow(
+                    provider: self,
+                    flow: flow,
+                    stage: .outboundData,
+                    process: ctx.process,
+                    remoteIP: ctx.remoteIP,
+                    remoteHostname: hostname,
+                    hostnameSource: hostnameSource,
+                    remotePort: ctx.remotePort,
+                    networkProtocol: ctx.networkProtocol,
+                    suspicionReason: risk
+                )
+                return .pause()
+            } else {
+                ExtensionCore.shared.recordConnection(ConnectionEvent(
+                    process: ctx.process,
+                    remoteIP: ctx.remoteIP,
+                    remoteHostname: hostname,
+                    hostnameSource: hostnameSource,
+                    remotePort: ctx.remotePort,
+                    networkProtocol: ctx.networkProtocol,
+                    action: "allowed",
+                    reason: "ask_user_tier2_allow"
                 ))
                 return .allow()
             }
@@ -445,6 +507,7 @@ final class FilterDataProvider: NEFilterDataProvider {
         flow: NEFilterSocketFlow,
         mode: FirewallMode,
         agentConnected: Bool,
+        hostConnected: Bool,
         process: ProcessIdentity,
         remoteIP: String,
         remoteHostname: String?,
@@ -508,7 +571,8 @@ final class FilterDataProvider: NEFilterDataProvider {
                     remoteHostname: remoteHostname,
                     hostnameSource: hostnameSource,
                     remotePort: remotePort,
-                    networkProtocol: networkProtocol
+                    networkProtocol: networkProtocol,
+                    suspicionReason: risk
                 )
                 return .pause()
             } else {
@@ -521,6 +585,53 @@ final class FilterDataProvider: NEFilterDataProvider {
                     networkProtocol: networkProtocol,
                     action: "allowed",
                     reason: "smart_guard_tier2_audit"
+                ))
+                return .allow()
+            }
+
+        case .askUser:
+            if let risk = RuleEngine.smartGuardSuspicionReason(
+                process: process,
+                remoteIP: remoteIP,
+                remoteHostname: remoteHostname,
+                remotePort: remotePort
+            ) {
+                guard hostConnected else {
+                    ExtensionCore.shared.recordConnection(ConnectionEvent(
+                        process: process,
+                        remoteIP: remoteIP,
+                        remoteHostname: remoteHostname,
+                        hostnameSource: hostnameSource,
+                        remotePort: remotePort,
+                        networkProtocol: networkProtocol,
+                        action: "allowed",
+                        reason: "ask_user_no_host:\(risk)"
+                    ))
+                    return .allow()
+                }
+                ExtensionCore.shared.enqueuePausedFlow(
+                    provider: self,
+                    flow: flow,
+                    stage: .newFlow,
+                    process: process,
+                    remoteIP: remoteIP,
+                    remoteHostname: remoteHostname,
+                    hostnameSource: hostnameSource,
+                    remotePort: remotePort,
+                    networkProtocol: networkProtocol,
+                    suspicionReason: risk
+                )
+                return .pause()
+            } else {
+                ExtensionCore.shared.recordConnection(ConnectionEvent(
+                    process: process,
+                    remoteIP: remoteIP,
+                    remoteHostname: remoteHostname,
+                    hostnameSource: hostnameSource,
+                    remotePort: remotePort,
+                    networkProtocol: networkProtocol,
+                    action: "allowed",
+                    reason: "ask_user_tier2_allow"
                 ))
                 return .allow()
             }
