@@ -1091,4 +1091,20 @@ final class SnatchCoreTests: XCTestCase {
         let third = ProcessInspector.inspect(auditTokenData: tokenData)
         XCTAssertEqual(first, third)
     }
+
+    func testWireGuardPerformToggleDoesNotDeadlockOnWGQuickPath() {
+        let manager = WireGuardManager()
+        // Calling setEnabledSync enters performToggle() which acquires stateLock and
+        // immediately reads wgQuickPath. Regression test against re-entrant lock deadlock.
+        let done = expectation(description: "performToggle completes without deadlock")
+        DispatchQueue.global().async {
+            do {
+                _ = try manager.setEnabledSync(enabled: true, profile: "__nonexistent_profile_for_test__")
+            } catch {
+                // Expected to throw (.wgQuickNotFound, .noProfilesFound, or .unknownProfile)
+            }
+            done.fulfill()
+        }
+        wait(for: [done], timeout: 2.0)
+    }
 }

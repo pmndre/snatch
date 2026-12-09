@@ -41,7 +41,11 @@ final class WireGuardManager: ObservableObject {
     @Published var lastError: String?
 
     private let workQueue = DispatchQueue(label: "dev.drcmda.snatch.wireguard", qos: .userInitiated)
+    /// Serializes `wg-quick` up/down operations inside `performToggle`. Never use for fast getters.
     private let stateLock = NSLock()
+    /// Dedicated short-lived lock guarding only `cachedWGQuickPath` so reads from the main thread
+    /// or inside `performToggle` can never contend with or deadlock against `stateLock`.
+    private let pathCacheLock = NSLock()
     private var cachedWGQuickPath: String?
 
     private static let configDirectories = [
@@ -59,14 +63,14 @@ final class WireGuardManager: ObservableObject {
     private static let safePathEnv = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
     var wgQuickPath: String? {
-        stateLock.lock()
+        pathCacheLock.lock()
         let cached = cachedWGQuickPath
-        stateLock.unlock()
+        pathCacheLock.unlock()
         if let cached { return cached }
         let found = Self.resolveWGQuickPath()
-        stateLock.lock()
+        pathCacheLock.lock()
         cachedWGQuickPath = found
-        stateLock.unlock()
+        pathCacheLock.unlock()
         return found
     }
 
@@ -91,9 +95,9 @@ final class WireGuardManager: ObservableObject {
         workQueue.async { [weak self] in
             guard let self else { return }
             let wgPath = Self.resolveWGQuickPath()
-            self.stateLock.lock()
+            self.pathCacheLock.lock()
             self.cachedWGQuickPath = wgPath
-            self.stateLock.unlock()
+            self.pathCacheLock.unlock()
             let discovered = self.discoverProfiles()
             let active = self.detectActiveProfile(among: discovered)
             DispatchQueue.main.async {
