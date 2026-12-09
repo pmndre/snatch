@@ -95,7 +95,7 @@ make release
 
 1. Click **Copy Pine Info** in the Snatch menu bar popover and paste it into your Pine firewall agent. See [PINE_AGENT_SETUP.md](PINE_AGENT_SETUP.md) for the full guide.
 2. For security, the agent doesn't read `~/.config/snatch/token` directly. It gives you a `pbcopy < ~/.config/snatch/token` command to run, then opens Pine's native secret dialogs (`add_mcp_server` and `add_source`) so you can paste the token (`⌘V`) yourself.
-3. **Other MCP clients:** Sandboxed agents can use the bundled stdio bridge at `/Applications/Snatch.app/Contents/Resources/snatch-mcp-stdio.py`. Streamable HTTP clients can connect directly to `http://127.0.0.1:47717/mcp` with `Authorization: Bearer <token>`.
+3. **Other MCP clients:** For Claude Desktop, Cursor, Claude Code, Codex, or other MCP clients, open **More → Copy MCP Config** in the menu bar to copy a ready-to-paste `mcpServers` JSON snippet using the bundled stdio bridge (`/Applications/Snatch.app/Contents/Resources/snatch-mcp-stdio.py`). The bridge reads `~/.config/snatch/token` automatically, so you don't need to put the token in your config file. Streamable HTTP clients can connect directly to `http://127.0.0.1:47717/mcp` with `Authorization: Bearer <token>`.
 
 ## Optional: WireGuard VPN + Tailscale
 

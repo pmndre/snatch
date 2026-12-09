@@ -438,6 +438,35 @@ final class AppController: ObservableObject, SnatchControlDelegate {
         }
     }
 
+    func mcpConfigJSON() -> String {
+        let bridgePath = Bundle.main.url(forResource: "snatch-mcp-stdio", withExtension: "py")?.path
+            ?? "/Applications/Snatch.app/Contents/Resources/snatch-mcp-stdio.py"
+        let payload: [String: Any] = [
+            "mcpServers": [
+                "snatch": [
+                    "command": "python3",
+                    "args": [bridgePath]
+                ]
+            ]
+        ]
+        if let data = try? JSONSerialization.data(
+            withJSONObject: payload,
+            options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        ), let json = String(data: data, encoding: .utf8) {
+            return json
+        }
+        return """
+        {
+          "mcpServers": {
+            "snatch": {
+              "command": "python3",
+              "args": ["\(bridgePath)"]
+            }
+          }
+        }
+        """
+    }
+
     func pineSetupInstructions() -> String {
         let port = config.mcpPort
         let tokenPath = ruleStore.configDirectory.appendingPathComponent("token").path

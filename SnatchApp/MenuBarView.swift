@@ -52,6 +52,7 @@ private struct TranslucentBackdrop: NSViewRepresentable {
 struct MenuBarView: View {
     @ObservedObject var controller: AppController
     @State private var copiedFeedback = false
+    @State private var copiedMCPFeedback = false
     @State private var copiedTokenFeedback = false
     @State private var copyHovered = false
     @State private var blocklistHovered = false
@@ -888,6 +889,14 @@ struct MenuBarView: View {
                     ))
                 }
                 Divider()
+                Button(copiedMCPFeedback ? "MCP Config Copied!" : "Copy MCP Config") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(controller.mcpConfigJSON(), forType: .string)
+                    copiedMCPFeedback = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                        copiedMCPFeedback = false
+                    }
+                }
                 Button(copiedTokenFeedback ? "Token Copied!" : "Copy Auth Token") {
                     let token = controller.ruleStore.bearerToken
                     NSPasteboard.general.clearContents()
