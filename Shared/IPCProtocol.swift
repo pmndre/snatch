@@ -8,6 +8,7 @@ import Foundation
     func updateSubscribedBlocklist(_ data: Data, reply: @escaping (Bool) -> Void)
     func setAgentConnected(_ connected: Bool, reply: @escaping (Bool) -> Void)
     func submitDecision(_ jsonData: Data, reply: @escaping (Bool) -> Void)
+    func fetchStats(reply: @escaping (Data?) -> Void)
     func fetchSnapshot(reply: @escaping (Data?) -> Void)
 }
 

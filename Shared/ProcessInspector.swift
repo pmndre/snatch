@@ -7,6 +7,30 @@ public enum ProcessInspector {
     private static let csPlatformBinary: UInt32 = 0x0400_0000
     private static let csAdHoc: UInt32 = 0x0000_0002
 
+    /// Audit-token keyed cache of resolved ProcessIdentity values.
+    /// Each 32-byte `audit_token_t` includes the kernel's monotonic `pidversion`,
+    /// so PID reuse produces a distinct key and cannot spoof a cached entry.
+    private struct CacheKey: Hashable {
+        let auditToken: Data
+        let responsibleToken: Data?
+    }
+
+    private struct CacheEntry {
+        let identity: ProcessIdentity
+        let expiresAt: CFAbsoluteTime
+    }
+
+    private static let cacheLock = NSLock()
+    private static var identityCache: [CacheKey: CacheEntry] = [:]
+    private static let cacheTTLSeconds: CFAbsoluteTime = 120.0
+    private static let maxCacheEntries = 1024
+
+    public static func clearCache() {
+        cacheLock.lock()
+        identityCache.removeAll(keepingCapacity: false)
+        cacheLock.unlock()
+    }
+
     /// Resolves an audit token (from NEFilterFlow or NEAppProxyFlow) into a rich ProcessIdentity.
     public static func inspect(auditTokenData: Data?, responsibleTokenData: Data? = nil) -> ProcessIdentity {
         guard let tokenData = auditTokenData,
@@ -14,11 +38,34 @@ public enum ProcessInspector {
             return ProcessIdentity(pid: -1, path: "<unknown>", name: "unknown")
         }
 
+        let normalizedResp: Data?
+        if let respData = responsibleTokenData,
+           respData != tokenData,
+           respData.count == MemoryLayout<audit_token_t>.size {
+            normalizedResp = respData
+        } else {
+            normalizedResp = nil
+        }
+
+        let cacheKey = CacheKey(auditToken: tokenData, responsibleToken: normalizedResp)
+        let now = CFAbsoluteTimeGetCurrent()
+
+        cacheLock.lock()
+        if let cached = identityCache[cacheKey] {
+            if cached.expiresAt > now {
+                cacheLock.unlock()
+                return cached.identity
+            }
+            identityCache.removeValue(forKey: cacheKey)
+        }
+        cacheLock.unlock()
+
         let token: audit_token_t = tokenData.withUnsafeBytes { raw in
             raw.load(as: audit_token_t.self)
         }
         let pid = audit_token_to_pid(token)
-        let path = pathForPID(pid) ?? "<pid:\(pid)>"
+        let resolvedPath = pathForPID(pid)
+        let path = resolvedPath ?? "<pid:\(pid)>"
         let name = URL(fileURLWithPath: path).lastPathComponent
 
         let parentPID = parentPIDForPID(pid)
@@ -26,9 +73,7 @@ public enum ProcessInspector {
         let parentName = parentPath.map { URL(fileURLWithPath: $0).lastPathComponent }
 
         var responsiblePath: String?
-        if let respData = responsibleTokenData,
-           respData != tokenData,
-           respData.count == MemoryLayout<audit_token_t>.size {
+        if let respData = normalizedResp {
             let respToken: audit_token_t = respData.withUnsafeBytes { $0.load(as: audit_token_t.self) }
             let respPID = audit_token_to_pid(respToken)
             responsiblePath = pathForPID(respPID)
@@ -37,7 +82,7 @@ public enum ProcessInspector {
         let codeSign = signingInfo(forAuditTokenData: tokenData)
         let cmdLine = commandLineForPID(pid)
 
-        return ProcessIdentity(
+        let identity = ProcessIdentity(
             pid: pid,
             path: path,
             name: name,
@@ -52,6 +97,27 @@ public enum ProcessInspector {
             responsiblePath: responsiblePath,
             commandLine: cmdLine
         )
+
+        // Only cache live processes whose path resolved cleanly.
+        if pid > 0, resolvedPath != nil {
+            cacheLock.lock()
+            if identityCache.count >= maxCacheEntries {
+                identityCache = identityCache.filter { $0.value.expiresAt > now }
+                if identityCache.count >= maxCacheEntries {
+                    let dropCount = maxCacheEntries / 2
+                    let oldestKeys = identityCache.sorted { $0.value.expiresAt < $1.value.expiresAt }
+                        .prefix(dropCount)
+                        .map(\.key)
+                    for key in oldestKeys {
+                        identityCache.removeValue(forKey: key)
+                    }
+                }
+            }
+            identityCache[cacheKey] = CacheEntry(identity: identity, expiresAt: now + cacheTTLSeconds)
+            cacheLock.unlock()
+        }
+
+        return identity
     }
 
     /// Inspects a binary file on disk for the `snatch_inspect_process` MCP tool.

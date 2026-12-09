@@ -47,13 +47,19 @@ final class ExtensionCore: NSObject, NSXPCListenerDelegate, SnatchExtensionXPCPr
 
     private var config = SnatchConfig()
     private var rules: [FirewallRule] = []
+    private var compiledRules = CompiledRuleTable()
     private var subscribedBlocklist = DomainBlocklistIndex()
     private var stats = ExtensionStats()
     private var agentConnected = false
 
     private var dnsCache: [String: DNSCacheEntry] = [:]
-    private var recentConnections: [ConnectionEvent] = []
-    private var recentDNS: [DNSLogEntry] = []
+    private var recentConnections = RingBuffer<ConnectionEvent>(capacity: SharedConstants.maxConnectionLogEntries)
+    private var recentDNS = RingBuffer<DNSLogEntry>(capacity: SharedConstants.maxDNSLogEntries)
+    /// Deduplicates Tier-2 audit notifications in the extension so routine allowed flows
+    /// never serialize JSON or cross XPC unless an SSE agent is connected and sees a new pair.
+    private var seenAuditPairs = Set<String>()
+    /// Reused strictly on `stateQueue` to avoid per-event encoder/formatter allocations.
+    private let stateEncoder = JSONCodec.makeEncoder()
 
     /// Pending groups keyed by PendingFlow.id
     private var pendingByID: [String: PendingGroup] = [:]
@@ -157,11 +163,13 @@ final class ExtensionCore: NSObject, NSXPCListenerDelegate, SnatchExtensionXPCPr
     func updateRules(_ jsonData: Data, reply: @escaping (Bool) -> Void) {
         do {
             let decoded = try JSONCodec.makeDecoder().decode([FirewallRule].self, from: jsonData)
+            let compiled = CompiledRuleTable(rules: decoded)
             stateQueue.async { [weak self] in
                 guard let self else { reply(false); return }
                 self.rules = decoded
+                self.compiledRules = compiled
                 self.reevaluatePendingLocked()
-                self.logger.info("Updated rule table (\(decoded.count) rules)")
+                self.logger.info("Updated rule table (\(decoded.count) rules, \(compiled.count) enabled)")
                 reply(true)
             }
         } catch {
@@ -213,6 +221,28 @@ final class ExtensionCore: NSObject, NSXPCListenerDelegate, SnatchExtensionXPCPr
         }
     }
 
+    func fetchStats(reply: @escaping (Data?) -> Void) {
+        stateQueue.async { [weak self] in
+            guard let self else {
+                reply(nil)
+                return
+            }
+            var currentStats = self.stats
+            currentStats.activePendingCount = self.pendingByID.count
+            currentStats.dnsCacheEntries = self.dnsCache.count
+
+            let pending = self.pendingByID.values.map { group -> PendingFlow in
+                var p = group.pending
+                p.flowCount = group.flows.count
+                return p
+            }.sorted { $0.createdAt < $1.createdAt }
+
+            let payload = ExtensionStatsSnapshot(stats: currentStats, pendingFlows: pending)
+            let data = try? self.stateEncoder.encode(payload)
+            reply(data)
+        }
+    }
+
     func fetchSnapshot(reply: @escaping (Data?) -> Void) {
         stateQueue.async { [weak self] in
             guard let self else {
@@ -232,18 +262,18 @@ final class ExtensionCore: NSObject, NSXPCListenerDelegate, SnatchExtensionXPCPr
             let snapshot = ExtensionSnapshot(
                 stats: currentStats,
                 pendingFlows: pending,
-                recentConnections: self.recentConnections,
-                recentDNS: self.recentDNS
+                recentConnections: self.recentConnections.orderedElements(),
+                recentDNS: self.recentDNS.orderedElements()
             )
-            let data = try? JSONCodec.makeEncoder().encode(snapshot)
+            let data = try? self.stateEncoder.encode(snapshot)
             reply(data)
         }
     }
 
     // MARK: - Provider State & Rule Access
 
-    func currentConfigAndRules() -> (SnatchConfig, [FirewallRule], Bool, Bool) {
-        stateQueue.sync { (config, rules, agentConnected, hostConnection != nil) }
+    func currentPolicyState() -> (SnatchConfig, CompiledRuleTable, Bool, Bool) {
+        stateQueue.sync { (config, compiledRules, agentConnected, hostConnection != nil) }
     }
 
     func currentDNSConfig() -> DNSConfig {
@@ -432,7 +462,7 @@ final class ExtensionCore: NSObject, NSXPCListenerDelegate, SnatchExtensionXPCPr
             self.pendingIDByGroupKey[groupKey] = pendingID
             timer.resume()
 
-            if let data = try? JSONCodec.makeEncoder().encode(pending) {
+            if let data = try? self.stateEncoder.encode(pending) {
                 self.hostProxy()?.didReceivePendingFlow(data)
             }
         }
@@ -460,7 +490,7 @@ final class ExtensionCore: NSObject, NSXPCListenerDelegate, SnatchExtensionXPCPr
                 remoteHostname: group.pending.remoteHostname,
                 remotePort: group.pending.remotePort,
                 networkProtocol: group.pending.networkProtocol,
-                rules: rules,
+                compiledRules: compiledRules,
                 config: config
             ) {
                 _ = resolvePendingLocked(id: id, action: eval.action, reason: eval.reason, timedOut: false)
@@ -566,10 +596,17 @@ final class ExtensionCore: NSObject, NSXPCListenerDelegate, SnatchExtensionXPCPr
 
     private func appendConnectionLocked(_ event: ConnectionEvent) {
         recentConnections.append(event)
-        if recentConnections.count > SharedConstants.maxConnectionLogEntries {
-            recentConnections.removeFirst(recentConnections.count - SharedConstants.maxConnectionLogEntries)
+        // Only push over XPC for brand-new Tier-2 audit pairs when an SSE agent is connected.
+        // All other connection logs stay in the extension's ring buffer and are fetched on demand.
+        guard agentConnected, event.reason == "smart_guard_tier2_audit" else { return }
+        let targetHost = event.remoteHostname.map { RuleEngine.registrableDomain(for: $0) } ?? event.remoteIP
+        let key = "\(event.process.stableKey)|\(targetHost)"
+        guard !seenAuditPairs.contains(key) else { return }
+        if seenAuditPairs.count > 4000 {
+            seenAuditPairs.removeAll(keepingCapacity: true)
         }
-        if let data = try? JSONCodec.makeEncoder().encode(event) {
+        seenAuditPairs.insert(key)
+        if let data = try? stateEncoder.encode(event) {
             hostProxy()?.didRecordConnection(data)
         }
     }
@@ -582,10 +619,9 @@ final class ExtensionCore: NSObject, NSXPCListenerDelegate, SnatchExtensionXPCPr
                 self.stats.totalDNSBlocked += 1
             }
             self.recentDNS.append(entry)
-            if self.recentDNS.count > SharedConstants.maxDNSLogEntries {
-                self.recentDNS.removeFirst(self.recentDNS.count - SharedConstants.maxDNSLogEntries)
-            }
-            if let data = try? JSONCodec.makeEncoder().encode(entry) {
+            // Only push blocked DNS entries over XPC while an SSE agent is listening for `dns_blocked`.
+            guard self.agentConnected, entry.action == "blocked" else { return }
+            if let data = try? self.stateEncoder.encode(entry) {
                 self.hostProxy()?.didRecordDNSQuery(data)
             }
         }

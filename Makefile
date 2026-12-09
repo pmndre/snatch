@@ -1,6 +1,7 @@
 SCHEME := Snatch
+CONFIGURATION ?= Release
 DERIVED := build/DerivedData
-APP_SRC := $(DERIVED)/Build/Products/Debug/Snatch.app
+APP_SRC := $(DERIVED)/Build/Products/$(CONFIGURATION)/Snatch.app
 APP_DST := /Applications/Snatch.app
 
 .PHONY: generate build test install run release clean
@@ -9,7 +10,7 @@ generate:
 	xcodegen generate
 
 build: generate
-	xcodebuild -project Snatch.xcodeproj -scheme $(SCHEME) -configuration Debug -derivedDataPath $(DERIVED) -allowProvisioningUpdates -allowProvisioningDeviceRegistration build
+	xcodebuild -project Snatch.xcodeproj -scheme $(SCHEME) -configuration $(CONFIGURATION) -derivedDataPath $(DERIVED) -allowProvisioningUpdates -allowProvisioningDeviceRegistration build
 
 test: generate
 	xcodebuild -project Snatch.xcodeproj -scheme SnatchCoreTests -derivedDataPath $(DERIVED) test

@@ -173,6 +173,23 @@ final class ExtensionClient: NSObject, SnatchHostXPCProtocol {
         }
     }
 
+    func fetchStats(completion: @escaping (ExtensionStatsSnapshot?) -> Void) {
+        queue.async { [weak self] in
+            guard let p = self?.proxy() else {
+                completion(nil)
+                return
+            }
+            p.fetchStats { data in
+                guard let data,
+                      let snap = try? JSONCodec.makeDecoder().decode(ExtensionStatsSnapshot.self, from: data) else {
+                    completion(nil)
+                    return
+                }
+                completion(snap)
+            }
+        }
+    }
+
     func fetchSnapshot(completion: @escaping (ExtensionSnapshot?) -> Void) {
         queue.async { [weak self] in
             guard let p = self?.proxy() else {

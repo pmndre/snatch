@@ -561,6 +561,19 @@ public struct ExtensionStats: Codable, Equatable, Sendable {
     }
 }
 
+public struct ExtensionStatsSnapshot: Codable, Equatable, Sendable {
+    public var stats: ExtensionStats
+    public var pendingFlows: [PendingFlow]
+
+    public init(
+        stats: ExtensionStats = ExtensionStats(),
+        pendingFlows: [PendingFlow] = []
+    ) {
+        self.stats = stats
+        self.pendingFlows = pendingFlows
+    }
+}
+
 public struct ExtensionSnapshot: Codable, Sendable {
     public var stats: ExtensionStats
     public var pendingFlows: [PendingFlow]
@@ -579,6 +592,50 @@ public struct ExtensionSnapshot: Codable, Sendable {
         self.recentDNS = recentDNS
     }
 }
+
+/// Fixed-capacity FIFO ring buffer with O(1) append (avoids O(n) `Array.removeFirst` memmoves).
+public struct RingBuffer<Element> {
+    private var storage: [Element] = []
+    private var head: Int = 0
+    public let capacity: Int
+
+    public init(capacity: Int) {
+        self.capacity = max(1, capacity)
+        self.storage.reserveCapacity(self.capacity)
+    }
+
+    public var count: Int { storage.count }
+    public var isEmpty: Bool { storage.isEmpty }
+
+    public mutating func append(_ element: Element) {
+        if storage.count < capacity {
+            storage.append(element)
+        } else {
+            storage[head] = element
+            head = (head + 1) % capacity
+        }
+    }
+
+    public mutating func removeAll(keepingCapacity: Bool = true) {
+        storage.removeAll(keepingCapacity: keepingCapacity)
+        head = 0
+    }
+
+    /// Returns elements in insertion order (oldest first).
+    public func orderedElements() -> [Element] {
+        guard !storage.isEmpty else { return [] }
+        if head == 0 || storage.count < capacity {
+            return storage
+        }
+        var result: [Element] = []
+        result.reserveCapacity(storage.count)
+        result.append(contentsOf: storage[head...])
+        result.append(contentsOf: storage[..<head])
+        return result
+    }
+}
+
+extension RingBuffer: Sendable where Element: Sendable {}
 
 public struct BinaryInspectionResult: Codable, Sendable {
     public var path: String

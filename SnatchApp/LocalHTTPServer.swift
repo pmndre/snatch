@@ -65,14 +65,21 @@ final class LocalHTTPServer {
         }
         newListener.start(queue: queue)
         self.listener = newListener
+    }
 
-        let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now() + 25, repeating: 25)
-        timer.setEventHandler { [weak self] in
-            self?.broadcastRawSSE(": keepalive\n\n")
+    private func updateKeepaliveTimerLocked() {
+        if sseClients.isEmpty {
+            keepaliveTimer?.cancel()
+            keepaliveTimer = nil
+        } else if keepaliveTimer == nil {
+            let timer = DispatchSource.makeTimerSource(queue: queue)
+            timer.schedule(deadline: .now() + 25, repeating: 25)
+            timer.setEventHandler { [weak self] in
+                self?.broadcastRawSSE(": keepalive\n\n")
+            }
+            timer.resume()
+            self.keepaliveTimer = timer
         }
-        timer.resume()
-        self.keepaliveTimer = timer
     }
 
     func stop() {
@@ -131,6 +138,7 @@ final class LocalHTTPServer {
     }
 
     private func notifyClientCount() {
+        updateKeepaliveTimerLocked()
         let count = sseClients.count
         countLock.lock()
         _sseClientCount = count

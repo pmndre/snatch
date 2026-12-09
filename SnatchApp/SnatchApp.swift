@@ -16,26 +16,30 @@ final class AppController: ObservableObject, SnatchControlDelegate {
     @Published var config: SnatchConfig
     @Published var rules: [FirewallRule]
     @Published var pendingFlows: [PendingFlow] = []
-    @Published var recentConnections: [ConnectionEvent] = []
-    @Published var recentDNS: [DNSLogEntry] = []
     @Published var stats = ExtensionStats()
     @Published var xpcConnected = false
     @Published var sseClientCount = 0
     @Published var launchAtLogin = false
     @Published var serverError: String?
 
+    /// Cached on-demand telemetry for MCP queries; never `@Published` because the
+    /// menu bar UI does not render connection/DNS logs.
+    private var recentConnections: [ConnectionEvent] = []
+    private var recentDNS: [DNSLogEntry] = []
+
     private let stateLock = NSLock()
-    /// Guarded by stateLock. Prevents overlapping snapshot fetches from stacking
-    /// up behind a backlogged extension state queue (see refreshSnapshot).
-    private var snapshotInFlight = false
-    private var snapshotGeneration = 0
+    /// Guarded by stateLock. Prevents overlapping stats fetches from stacking
+    /// up behind a backlogged extension state queue.
+    private var statsInFlight = false
+    private var statsGeneration = 0
     private let batchQueue = DispatchQueue(label: "dev.drcmda.snatch.batch")
     private var batchWorkItem: DispatchWorkItem?
     private var lastBatchSentAt: Date = .distantPast
     private var seenAuditPairs = Set<String>()
     private var pendingAuditItems: [[String: String]] = []
     private var auditDigestTimer: Timer?
-    private var refreshTimer: Timer?
+    private var popoverRefreshTimer: Timer?
+    private var isPopoverVisible = false
     private var cancellables = Set<AnyCancellable>()
     private var alertCoordinator: ConnectionAlertCoordinator?
 
@@ -98,12 +102,14 @@ final class AppController: ObservableObject, SnatchControlDelegate {
 
         extensionClient.onConnectionStateChanged = { [weak self] connected in
             guard let self else { return }
-            self.xpcConnected = connected
+            if self.xpcConnected != connected {
+                self.xpcConnected = connected
+            }
             if connected {
                 self.syncExtensionState()
                 self.extensionClient.pushSubscribedBlocklist(self.blocklistManager.currentPayload())
                 self.extensionClient.pushAgentConnected(self.sseClientCount > 0)
-                self.refreshSnapshot()
+                self.refreshStats()
             }
         }
 
@@ -145,32 +151,25 @@ final class AppController: ObservableObject, SnatchControlDelegate {
 
         extensionClient.onConnectionRecorded = { [weak self] event in
             guard let self else { return }
+            guard event.reason == "smart_guard_tier2_audit" else { return }
             self.stateLock.lock()
-            self.recentConnections.append(event)
-            if self.recentConnections.count > SharedConstants.maxConnectionLogEntries {
-                self.recentConnections.removeFirst(self.recentConnections.count - SharedConstants.maxConnectionLogEntries)
-            }
-            // Stats are single-sourced from the extension snapshot (refreshSnapshot):
-            // incrementing here as well double-counted and then flapped on overwrite.
-            if event.reason == "smart_guard_tier2_audit" {
-                let targetHost = event.remoteHostname.map { RuleEngine.registrableDomain(for: $0) } ?? event.remoteIP
-                let key = "\(event.process.stableKey)|\(targetHost)"
-                if !self.seenAuditPairs.contains(key) {
-                    if self.seenAuditPairs.count > 4000 {
-                        self.seenAuditPairs.removeAll()
-                    }
-                    self.seenAuditPairs.insert(key)
-                    if self.pendingAuditItems.count < 25 {
-                        self.pendingAuditItems.append([
-                            "proc": event.process.name,
-                            "sig": event.process.signingID ?? "",
-                            "team": event.process.teamID ?? "",
-                            "path": event.process.path,
-                            "host": event.remoteHostname ?? event.remoteIP,
-                            "base_domain": targetHost,
-                            "port": String(event.remotePort)
-                        ])
-                    }
+            let targetHost = event.remoteHostname.map { RuleEngine.registrableDomain(for: $0) } ?? event.remoteIP
+            let key = "\(event.process.stableKey)|\(targetHost)"
+            if !self.seenAuditPairs.contains(key) {
+                if self.seenAuditPairs.count > 4000 {
+                    self.seenAuditPairs.removeAll(keepingCapacity: true)
+                }
+                self.seenAuditPairs.insert(key)
+                if self.pendingAuditItems.count < 25 {
+                    self.pendingAuditItems.append([
+                        "proc": event.process.name,
+                        "sig": event.process.signingID ?? "",
+                        "team": event.process.teamID ?? "",
+                        "path": event.process.path,
+                        "host": event.remoteHostname ?? event.remoteIP,
+                        "base_domain": targetHost,
+                        "port": String(event.remotePort)
+                    ])
                 }
             }
             self.stateLock.unlock()
@@ -178,21 +177,18 @@ final class AppController: ObservableObject, SnatchControlDelegate {
 
         extensionClient.onDNSRecorded = { [weak self] entry in
             guard let self else { return }
-            self.stateLock.lock()
-            self.recentDNS.append(entry)
-            if self.recentDNS.count > SharedConstants.maxDNSLogEntries {
-                self.recentDNS.removeFirst(self.recentDNS.count - SharedConstants.maxDNSLogEntries)
-            }
             if entry.action == "blocked" {
                 self.httpServer.broadcastEvent(name: "dns_blocked", id: entry.id.uuidString, payload: entry)
             }
-            self.stateLock.unlock()
         }
 
         httpServer.onSSEClientCountChanged = { [weak self] count in
             guard let self else { return }
-            self.sseClientCount = count
+            if self.sseClientCount != count {
+                self.sseClientCount = count
+            }
             self.extensionClient.pushAgentConnected(count > 0)
+            self.updateAuditDigestTimer(active: count > 0)
             if count > 0 {
                 self.schedulePendingBatchBroadcast()
             }
@@ -273,13 +269,6 @@ final class AppController: ObservableObject, SnatchControlDelegate {
         }
         extensionClient.connect()
         extensionManager.refreshProviderStates(autoUpgradeIfInstalled: true)
-        refreshTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
-            self?.refreshSnapshot()
-            self?.wireGuardManager.refresh()
-        }
-        auditDigestTimer = Timer.scheduledTimer(withTimeInterval: 45.0, repeats: true) { [weak self] _ in
-            self?.flushAuditDigest()
-        }
         if config.vpnAutoConnect {
             let preferred = config.vpnPreferredProfile
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
@@ -287,6 +276,36 @@ final class AppController: ObservableObject, SnatchControlDelegate {
             }
         }
         blocklistManager.startAutoRefresh()
+    }
+
+    /// Runs lightweight stats + WireGuard polling only while the menu bar popover
+    /// is open so Snatch.app stays completely idle in the background.
+    func setPopoverVisible(_ visible: Bool) {
+        guard isPopoverVisible != visible else { return }
+        isPopoverVisible = visible
+        popoverRefreshTimer?.invalidate()
+        popoverRefreshTimer = nil
+
+        if visible {
+            refreshStats()
+            wireGuardManager.refresh()
+            popoverRefreshTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
+                self?.refreshStats()
+                self?.wireGuardManager.refresh()
+            }
+        }
+    }
+
+    private func updateAuditDigestTimer(active: Bool) {
+        if active {
+            guard auditDigestTimer == nil else { return }
+            auditDigestTimer = Timer.scheduledTimer(withTimeInterval: 45.0, repeats: true) { [weak self] _ in
+                self?.flushAuditDigest()
+            }
+        } else {
+            auditDigestTimer?.invalidate()
+            auditDigestTimer = nil
+        }
     }
 
     private func flushAuditDigest() {
@@ -319,52 +338,100 @@ final class AppController: ObservableObject, SnatchControlDelegate {
         extensionClient.pushRules(all)
     }
 
-    func refreshSnapshot() {
+    func refreshStats() {
         stateLock.lock()
-        guard xpcConnected, !snapshotInFlight else {
+        guard xpcConnected, !statsInFlight else {
             stateLock.unlock()
             return
         }
-        snapshotInFlight = true
-        snapshotGeneration += 1
-        let generation = snapshotGeneration
+        statsInFlight = true
+        statsGeneration += 1
+        let generation = statsGeneration
         stateLock.unlock()
 
         // Safety reset: if the XPC connection dies mid-call the reply may never
-        // arrive, which would otherwise wedge snapshot refresh forever.
+        // arrive, which would otherwise wedge stats refresh forever.
         DispatchQueue.global().asyncAfter(deadline: .now() + 10) { [weak self] in
             guard let self else { return }
             self.stateLock.lock()
-            if self.snapshotGeneration == generation {
-                self.snapshotInFlight = false
+            if self.statsGeneration == generation {
+                self.statsInFlight = false
             }
             self.stateLock.unlock()
         }
 
-        extensionClient.fetchSnapshot { [weak self] snap in
+        extensionClient.fetchStats { [weak self] snap in
             guard let self else { return }
             self.stateLock.lock()
-            // Only the current generation may clear the flag: a stale reply
-            // arriving after the safety reset (and a newer fetch's start)
-            // must not reopen single-flight overlap.
-            if self.snapshotGeneration == generation {
-                self.snapshotInFlight = false
+            if self.statsGeneration == generation {
+                self.statsInFlight = false
             }
             self.stateLock.unlock()
             guard let snap else { return }
             DispatchQueue.main.async {
                 self.stateLock.lock()
-                self.stats = snap.stats
-                self.pendingFlows = snap.pendingFlows
-                if !snap.recentConnections.isEmpty {
-                    self.recentConnections = snap.recentConnections
-                }
-                if !snap.recentDNS.isEmpty {
-                    self.recentDNS = snap.recentDNS
-                }
+                let statsChanged = self.stats != snap.stats
+                let pendingChanged = self.pendingFlows != snap.pendingFlows
                 self.stateLock.unlock()
+
+                if statsChanged {
+                    self.stateLock.lock()
+                    self.stats = snap.stats
+                    self.stateLock.unlock()
+                }
+                if pendingChanged {
+                    self.stateLock.lock()
+                    self.pendingFlows = snap.pendingFlows
+                    self.stateLock.unlock()
+                }
             }
         }
+    }
+
+    /// Synchronous on-demand stats pull used by MCP `snatch_status` on `mcpQueue`.
+    private func fetchStatsSync(timeout: TimeInterval = 1.0) -> ExtensionStatsSnapshot? {
+        guard xpcConnected else { return nil }
+        let sem = DispatchSemaphore(value: 0)
+        var result: ExtensionStatsSnapshot?
+        extensionClient.fetchStats { snap in
+            result = snap
+            sem.signal()
+        }
+        _ = sem.wait(timeout: .now() + timeout)
+        if let snap = result {
+            DispatchQueue.main.async {
+                if self.stats != snap.stats {
+                    self.stateLock.lock()
+                    self.stats = snap.stats
+                    self.stateLock.unlock()
+                }
+                if self.pendingFlows != snap.pendingFlows {
+                    self.stateLock.lock()
+                    self.pendingFlows = snap.pendingFlows
+                    self.stateLock.unlock()
+                }
+            }
+        }
+        return result
+    }
+
+    /// Synchronous on-demand full snapshot pull used by MCP log queries on `mcpQueue`.
+    private func fetchSnapshotSync(timeout: TimeInterval = 1.5) -> ExtensionSnapshot? {
+        guard xpcConnected else { return nil }
+        let sem = DispatchSemaphore(value: 0)
+        var result: ExtensionSnapshot?
+        extensionClient.fetchSnapshot { snap in
+            result = snap
+            sem.signal()
+        }
+        _ = sem.wait(timeout: .now() + timeout)
+        if let snap = result {
+            stateLock.lock()
+            recentConnections = snap.recentConnections
+            recentDNS = snap.recentDNS
+            stateLock.unlock()
+        }
+        return result
     }
 
     // MARK: - Local UI Actions
@@ -571,9 +638,10 @@ final class AppController: ObservableObject, SnatchControlDelegate {
 
     func mcpGetStatus() -> [String: Any] {
         let cfg = ruleStore.currentConfig()
+        let fresh = fetchStatsSync()
         stateLock.lock()
-        let currentStats = stats
-        let pendingCount = pendingFlows.count
+        let currentStats = fresh?.stats ?? stats
+        let pendingCount = fresh?.pendingFlows.count ?? pendingFlows.count
         stateLock.unlock()
 
         var vpnDict = wireGuardManager.statusDictionary()
@@ -636,8 +704,9 @@ final class AppController: ObservableObject, SnatchControlDelegate {
         hostFilter: String?,
         actionFilter: String?
     ) -> [ConnectionEvent] {
+        let fresh = fetchSnapshotSync()
         stateLock.lock()
-        var list = recentConnections
+        var list = fresh?.recentConnections ?? recentConnections
         stateLock.unlock()
 
         if let p = processFilter?.lowercased(), !p.isEmpty {
@@ -660,8 +729,9 @@ final class AppController: ObservableObject, SnatchControlDelegate {
     }
 
     func mcpRecentDNS(limit: Int, domainFilter: String?, actionFilter: String?) -> [DNSLogEntry] {
+        let fresh = fetchSnapshotSync()
         stateLock.lock()
-        var list = recentDNS
+        var list = fresh?.recentDNS ?? recentDNS
         stateLock.unlock()
 
         if let d = domainFilter?.lowercased(), !d.isEmpty {

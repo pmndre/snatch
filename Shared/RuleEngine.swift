@@ -45,6 +45,30 @@ public enum RuleEngine {
         config: SnatchConfig,
         now: Date = Date()
     ) -> RuleEvaluationResult? {
+        evaluate(
+            process: process,
+            remoteIP: remoteIP,
+            remoteHostname: remoteHostname,
+            remotePort: remotePort,
+            networkProtocol: networkProtocol,
+            compiledRules: CompiledRuleTable(rules: rules),
+            config: config,
+            now: now
+        )
+    }
+
+    /// Hot-path overload using a pre-indexed `CompiledRuleTable` so each flow checks only
+    /// candidate rules matching its process instead of scanning the entire rule table.
+    public static func evaluate(
+        process: ProcessIdentity,
+        remoteIP: String,
+        remoteHostname: String?,
+        remotePort: UInt16,
+        networkProtocol: String,
+        compiledRules: CompiledRuleTable,
+        config: SnatchConfig,
+        now: Date = Date()
+    ) -> RuleEvaluationResult? {
         // 0. Always fast-path allow loopback, Snatch itself, and Pine's control plane to prevent deadlock.
         if isLoopbackIP(remoteIP) {
             return RuleEvaluationResult(action: .allow, reason: "loopback_fastpath")
@@ -63,36 +87,16 @@ public enum RuleEngine {
             return RuleEvaluationResult(action: .allow, reason: "mode_allow_all")
         }
 
-        // 2. Match against active, non-expired rules.
+        // 2. Match against pre-indexed active, non-expired rules.
         // Rank by specificity; immutable rules take precedence, and on equal specificity deny beats allow.
-        var bestRule: FirewallRule?
-        var bestScore = -1
-
-        for rule in rules {
-            guard rule.enabled, !rule.isExpired(at: now) else { continue }
-            guard matchesProcess(rule.process, identity: process) else { continue }
-            guard matchesHost(
-                rule.host,
-                ip: remoteIP,
-                hostname: remoteHostname,
-                port: remotePort,
-                networkProtocol: networkProtocol
-            ) else { continue }
-
-            let score = specificityScore(for: rule)
-            if score > bestScore {
-                bestScore = score
-                bestRule = rule
-            } else if score == bestScore, let existing = bestRule {
-                if rule.immutable && !existing.immutable {
-                    bestRule = rule
-                } else if rule.immutable == existing.immutable && rule.action == .deny && existing.action == .allow {
-                    bestRule = rule
-                }
-            }
-        }
-
-        if let bestRule {
+        if let bestRule = compiledRules.bestMatchingRule(
+            process: process,
+            remoteIP: remoteIP,
+            remoteHostname: remoteHostname,
+            remotePort: remotePort,
+            networkProtocol: networkProtocol,
+            now: now
+        ) {
             let reason = bestRule.reason ?? "rule:\(bestRule.id.uuidString.prefix(8))"
             return RuleEvaluationResult(action: bestRule.action, matchedRule: bestRule, reason: reason)
         }
@@ -252,7 +256,7 @@ public enum RuleEngine {
 
     // MARK: - Private Matchers
 
-    private static func matchesProcess(_ matcher: ProcessMatcher, identity: ProcessIdentity) -> Bool {
+    fileprivate static func matchesProcess(_ matcher: ProcessMatcher, identity: ProcessIdentity) -> Bool {
         if let signingID = matcher.signingID {
             guard identity.signingID == signingID else { return false }
         }
@@ -271,34 +275,7 @@ public enum RuleEngine {
         return true
     }
 
-    private static func matchesHost(
-        _ matcher: HostMatcher,
-        ip: String,
-        hostname: String?,
-        port: UInt16,
-        networkProtocol: String
-    ) -> Bool {
-        if let proto = matcher.networkProtocol?.lowercased(), proto != "any" {
-            guard proto == networkProtocol.lowercased() else { return false }
-        }
-        if let expectedPort = matcher.port {
-            guard expectedPort == port else { return false }
-        }
-        if let domainPattern = matcher.domain {
-            guard let hostname, matchesDomainPattern(domainPattern, host: hostname) else {
-                return false
-            }
-        }
-        if let expectedIP = matcher.ip {
-            guard ip == expectedIP else { return false }
-        }
-        if let cidr = matcher.cidr {
-            guard ipMatchesCIDR(ip, cidr: cidr) else { return false }
-        }
-        return true
-    }
-
-    private static func specificityScore(for rule: FirewallRule) -> Int {
+    fileprivate static func specificityScore(for rule: FirewallRule) -> Int {
         var score = 0
         if rule.immutable { score += 10_000 }
         if rule.process.signingID != nil { score += 400 }
@@ -463,19 +440,23 @@ public enum RuleEngine {
         return nil
     }
 
+    private static let privateIPv4CIDRs: [(UInt32, UInt32)] = [
+        (0x0A00_0000, 0xFF00_0000), // 10.0.0.0/8
+        (0xAC10_0000, 0xFFF0_0000), // 172.16.0.0/12
+        (0xC0A8_0000, 0xFFFF_0000), // 192.168.0.0/16
+        (0xA9FE_0000, 0xFFFF_0000), // 169.254.0.0/16
+        (0x6440_0000, 0xFFC0_0000), // 100.64.0.0/10 (Tailscale / CGNAT)
+        (0xE000_0000, 0xF000_0000), // 224.0.0.0/4 (Multicast)
+        (0xFFFF_FFFF, 0xFFFF_FFFF)  // 255.255.255.255/32
+    ]
+
     public static func isPrivateOrLocalIP(_ ip: String) -> Bool {
         if isLoopbackIP(ip) { return true }
-        let privateCIDRs = [
-            "10.0.0.0/8",
-            "172.16.0.0/12",
-            "192.168.0.0/16",
-            "169.254.0.0/16",
-            "100.64.0.0/10", // Tailscale / CGNAT
-            "224.0.0.0/4",   // Multicast
-            "255.255.255.255/32"
-        ]
-        for cidr in privateCIDRs where ipMatchesCIDR(ip, cidr: cidr) {
-            return true
+        if let addr = parseIPv4(ip) {
+            for (network, mask) in privateIPv4CIDRs where (addr & mask) == network {
+                return true
+            }
+            return false
         }
         let lower = ip.lowercased()
         if lower.hasPrefix("fe80:") || lower.hasPrefix("fc") || lower.hasPrefix("fd") || lower.hasPrefix("ff") {
@@ -520,7 +501,7 @@ public enum RuleEngine {
         return (ip, mask)
     }
 
-    private static func parseIPv4(_ ip: String) -> UInt32? {
+    fileprivate static func parseIPv4(_ ip: String) -> UInt32? {
         var addr = in_addr()
         guard inet_pton(AF_INET, ip, &addr) == 1 else { return nil }
         return UInt32(bigEndian: addr.s_addr)
@@ -545,6 +526,239 @@ public enum RuleEngine {
             return "subscription_blocklist"
         }
         return nil
+    }
+}
+
+/// Pre-indexed rule table built once when rules update so per-flow evaluation
+/// avoids O(N) scans, repeated domain lowercasing, and repeated CIDR parsing.
+public struct CompiledRuleTable: Sendable {
+    private enum CompiledDomainPattern: Sendable {
+        case none
+        case empty
+        case any
+        case exact(String)
+        case wildcard(base: String, dotSuffix: String)
+
+        init(_ raw: String?) {
+            guard let raw else {
+                self = .none
+                return
+            }
+            let p = RuleEngine.normalizeDomain(raw)
+            if p.isEmpty {
+                self = .empty
+            } else if p == "*" {
+                self = .any
+            } else if p.hasPrefix("*.") {
+                let base = String(p.dropFirst(2))
+                self = base.isEmpty ? .empty : .wildcard(base: base, dotSuffix: ".\(base)")
+            } else {
+                self = .exact(p)
+            }
+        }
+
+        func matches(normalizedHost: String?) -> Bool {
+            switch self {
+            case .none:
+                return true
+            case .empty:
+                return false
+            case .any:
+                guard let normalizedHost, !normalizedHost.isEmpty else { return false }
+                return true
+            case .exact(let expected):
+                return normalizedHost == expected
+            case .wildcard(let base, let dotSuffix):
+                guard let normalizedHost, !normalizedHost.isEmpty else { return false }
+                return normalizedHost == base || normalizedHost.hasSuffix(dotSuffix)
+            }
+        }
+    }
+
+    private struct CompiledRule: Sendable {
+        let rule: FirewallRule
+        let score: Int
+        let normalizedProto: String?
+        let domainPattern: CompiledDomainPattern
+        let hasCIDR: Bool
+        let parsedCIDR: (UInt32, UInt32)?
+
+        init(_ rule: FirewallRule) {
+            self.rule = rule
+            self.score = RuleEngine.specificityScore(for: rule)
+            if let proto = rule.host.networkProtocol?.lowercased(), proto != "any" {
+                self.normalizedProto = proto
+            } else {
+                self.normalizedProto = nil
+            }
+            self.domainPattern = CompiledDomainPattern(rule.host.domain)
+            if let cidr = rule.host.cidr {
+                self.hasCIDR = true
+                if let (network, mask) = RuleEngine.parseIPv4CIDR(cidr) {
+                    self.parsedCIDR = (network & mask, mask)
+                } else {
+                    self.parsedCIDR = nil
+                }
+            } else {
+                self.hasCIDR = false
+                self.parsedCIDR = nil
+            }
+        }
+    }
+
+    private struct Buckets: Sendable {
+        var bySigningID: [String: [CompiledRule]] = [:]
+        var byPath: [String: [CompiledRule]] = [:]
+        var byTeamID: [String: [CompiledRule]] = [:]
+        var fallback: [CompiledRule] = []
+
+        mutating func insert(_ compiled: CompiledRule) {
+            let p = compiled.rule.process
+            if let sig = p.signingID {
+                bySigningID[sig, default: []].append(compiled)
+            } else if let path = p.path {
+                byPath[path, default: []].append(compiled)
+            } else if let team = p.teamID {
+                byTeamID[team, default: []].append(compiled)
+            } else {
+                fallback.append(compiled)
+            }
+        }
+
+        func forEachCandidate(for process: ProcessIdentity, _ body: (CompiledRule) -> Void) {
+            if let sig = process.signingID, let bucket = bySigningID[sig] {
+                for item in bucket { body(item) }
+            }
+            if let bucket = byPath[process.path] {
+                for item in bucket { body(item) }
+            }
+            if let team = process.teamID, let bucket = byTeamID[team] {
+                for item in bucket { body(item) }
+            }
+            for item in fallback { body(item) }
+        }
+
+        func anyMatches(for process: ProcessIdentity, now: Date) -> Bool {
+            if let sig = process.signingID, let bucket = bySigningID[sig] {
+                for item in bucket where !item.rule.isExpired(at: now) && RuleEngine.matchesProcess(item.rule.process, identity: process) {
+                    return true
+                }
+            }
+            if let bucket = byPath[process.path] {
+                for item in bucket where !item.rule.isExpired(at: now) && RuleEngine.matchesProcess(item.rule.process, identity: process) {
+                    return true
+                }
+            }
+            if let team = process.teamID, let bucket = byTeamID[team] {
+                for item in bucket where !item.rule.isExpired(at: now) && RuleEngine.matchesProcess(item.rule.process, identity: process) {
+                    return true
+                }
+            }
+            for item in fallback where !item.rule.isExpired(at: now) && RuleEngine.matchesProcess(item.rule.process, identity: process) {
+                return true
+            }
+            return false
+        }
+    }
+
+    private let allBuckets: Buckets
+    private let domainRuleBuckets: Buckets
+    private let domainDenyBuckets: Buckets
+    public let count: Int
+
+    public init(rules: [FirewallRule] = []) {
+        var all = Buckets()
+        var domainAll = Buckets()
+        var domainDeny = Buckets()
+        var enabledCount = 0
+
+        for rule in rules where rule.enabled {
+            enabledCount += 1
+            let compiled = CompiledRule(rule)
+            all.insert(compiled)
+            if let domain = rule.host.domain, !domain.isEmpty {
+                domainAll.insert(compiled)
+                if rule.action == .deny {
+                    domainDeny.insert(compiled)
+                }
+            }
+        }
+
+        self.allBuckets = all
+        self.domainRuleBuckets = domainAll
+        self.domainDenyBuckets = domainDeny
+        self.count = enabledCount
+    }
+
+    public func hasApplicableDomainDenyRule(process: ProcessIdentity, now: Date = Date()) -> Bool {
+        domainDenyBuckets.anyMatches(for: process, now: now)
+    }
+
+    public func hasApplicableDomainRule(process: ProcessIdentity, now: Date = Date()) -> Bool {
+        domainRuleBuckets.anyMatches(for: process, now: now)
+    }
+
+    fileprivate func bestMatchingRule(
+        process: ProcessIdentity,
+        remoteIP: String,
+        remoteHostname: String?,
+        remotePort: UInt16,
+        networkProtocol: String,
+        now: Date
+    ) -> FirewallRule? {
+        let normalizedHost = remoteHostname.map(RuleEngine.normalizeDomain)
+        let protoLower = networkProtocol.lowercased()
+        var parsedRemoteIPv4: UInt32?? = nil // lazy parse at most once
+
+        var bestRule: FirewallRule?
+        var bestScore = -1
+
+        allBuckets.forEachCandidate(for: process) { compiled in
+            let rule = compiled.rule
+            // Quick score pruning before deeper checks when strictly worse.
+            if compiled.score < bestScore { return }
+            guard !rule.isExpired(at: now) else { return }
+            guard RuleEngine.matchesProcess(rule.process, identity: process) else { return }
+
+            // Host checks
+            if let expectedProto = compiled.normalizedProto, expectedProto != protoLower {
+                return
+            }
+            if let expectedPort = rule.host.port, expectedPort != remotePort {
+                return
+            }
+            if !compiled.domainPattern.matches(normalizedHost: normalizedHost) {
+                return
+            }
+            if let expectedIP = rule.host.ip, expectedIP != remoteIP {
+                return
+            }
+            if compiled.hasCIDR {
+                guard let (network, mask) = compiled.parsedCIDR else { return }
+                let ipVal: UInt32?
+                if let cached = parsedRemoteIPv4 {
+                    ipVal = cached
+                } else {
+                    let v = RuleEngine.parseIPv4(remoteIP)
+                    parsedRemoteIPv4 = .some(v)
+                    ipVal = v
+                }
+                guard let addr = ipVal, (addr & mask) == network else { return }
+            }
+
+            if compiled.score > bestScore {
+                bestScore = compiled.score
+                bestRule = rule
+            } else if compiled.score == bestScore, let existing = bestRule {
+                if rule.immutable && !existing.immutable {
+                    bestRule = rule
+                } else if rule.immutable == existing.immutable && rule.action == .deny && existing.action == .allow {
+                    bestRule = rule
+                }
+            }
+        }
+
+        return bestRule
     }
 }
 

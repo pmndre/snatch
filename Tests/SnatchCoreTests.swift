@@ -910,4 +910,185 @@ final class SnatchCoreTests: XCTestCase {
         XCTAssertEqual(decoded.suspicionReason, "script_or_shell")
         XCTAssertEqual(decoded.displayTarget, "example.com:443")
     }
+
+    // MARK: - Performance Data Structures & Caches
+
+    func testRingBufferOrderingAndWrapAround() {
+        var ring = RingBuffer<Int>(capacity: 3)
+        XCTAssertTrue(ring.isEmpty)
+        XCTAssertEqual(ring.orderedElements(), [])
+
+        ring.append(1)
+        ring.append(2)
+        XCTAssertEqual(ring.orderedElements(), [1, 2])
+
+        ring.append(3)
+        XCTAssertEqual(ring.orderedElements(), [1, 2, 3])
+
+        ring.append(4)
+        ring.append(5)
+        XCTAssertEqual(ring.count, 3)
+        XCTAssertEqual(ring.orderedElements(), [3, 4, 5])
+
+        ring.removeAll()
+        XCTAssertTrue(ring.isEmpty)
+        XCTAssertEqual(ring.orderedElements(), [])
+    }
+
+    func testCompiledRuleTableMatchesAndBucketing() {
+        let app = ProcessIdentity(
+            pid: 500,
+            path: "/Applications/TestApp.app/Contents/MacOS/TestApp",
+            name: "TestApp",
+            signingID: "com.example.testapp",
+            teamID: "TEAMXYZ"
+        )
+        let config = SnatchConfig(mode: .smartGuard, allowApplePlatformBinaries: false)
+
+        let rules: [FirewallRule] = [
+            FirewallRule(
+                action: .allow,
+                process: ProcessMatcher(teamID: "TEAMXYZ"),
+                host: HostMatcher(cidr: "198.51.100.0/24"),
+                persistence: .permanent,
+                reason: "team_cidr"
+            ),
+            FirewallRule(
+                action: .deny,
+                process: ProcessMatcher(signingID: "com.example.testapp"),
+                host: HostMatcher(domain: "*.tracker.example.com", networkProtocol: "tcp"),
+                persistence: .permanent,
+                reason: "deny_tracker"
+            ),
+            FirewallRule(
+                action: .allow,
+                process: ProcessMatcher(pathPrefix: "/Applications/TestApp.app/"),
+                host: HostMatcher(domain: "api.example.com", port: 443),
+                persistence: .permanent,
+                reason: "allow_api"
+            ),
+            FirewallRule(
+                action: .deny,
+                process: ProcessMatcher(signingID: "com.example.testapp"),
+                host: HostMatcher(domain: "disabled.example.com"),
+                persistence: .permanent,
+                enabled: false,
+                reason: "disabled_rule"
+            ),
+            FirewallRule(
+                action: .deny,
+                process: ProcessMatcher(signingID: "com.example.testapp"),
+                host: HostMatcher(domain: "expired.example.com"),
+                persistence: .session,
+                expiresAt: Date().addingTimeInterval(-60),
+                reason: "expired_rule"
+            )
+        ]
+
+        let compiled = CompiledRuleTable(rules: rules)
+        XCTAssertEqual(compiled.count, 4) // disabled rule excluded at compile time
+        XCTAssertTrue(compiled.hasApplicableDomainDenyRule(process: app))
+        XCTAssertTrue(compiled.hasApplicableDomainRule(process: app))
+
+        // Deny wildcard domain matches subdomain and beats team CIDR
+        let trackerEval = RuleEngine.evaluate(
+            process: app,
+            remoteIP: "198.51.100.42",
+            remoteHostname: "ingest.TRACKER.example.com.",
+            remotePort: 443,
+            networkProtocol: "tcp",
+            compiledRules: compiled,
+            config: config
+        )
+        XCTAssertEqual(trackerEval?.action, .deny)
+        XCTAssertEqual(trackerEval?.reason, "deny_tracker")
+
+        // Team CIDR matches when domain doesn't match deny
+        let cidrEval = RuleEngine.evaluate(
+            process: app,
+            remoteIP: "198.51.100.99",
+            remoteHostname: "other.example.org",
+            remotePort: 8080,
+            networkProtocol: "tcp",
+            compiledRules: compiled,
+            config: config
+        )
+        XCTAssertEqual(cidrEval?.action, .allow)
+        XCTAssertEqual(cidrEval?.reason, "team_cidr")
+
+        // pathPrefix + exact domain + port
+        let apiEval = RuleEngine.evaluate(
+            process: app,
+            remoteIP: "93.184.216.34",
+            remoteHostname: "api.example.com",
+            remotePort: 443,
+            networkProtocol: "tcp",
+            compiledRules: compiled,
+            config: config
+        )
+        XCTAssertEqual(apiEval?.action, .allow)
+        XCTAssertEqual(apiEval?.reason, "allow_api")
+
+        // Disabled and expired rules must not match
+        XCTAssertNil(RuleEngine.evaluate(
+            process: app,
+            remoteIP: "93.184.216.34",
+            remoteHostname: "disabled.example.com",
+            remotePort: 443,
+            networkProtocol: "tcp",
+            compiledRules: compiled,
+            config: config
+        ))
+        XCTAssertNil(RuleEngine.evaluate(
+            process: app,
+            remoteIP: "93.184.216.34",
+            remoteHostname: "expired.example.com",
+            remotePort: 443,
+            networkProtocol: "tcp",
+            compiledRules: compiled,
+            config: config
+        ))
+    }
+
+    func testPrecomputedPrivateOrLocalIP() {
+        XCTAssertTrue(RuleEngine.isPrivateOrLocalIP("127.0.0.1"))
+        XCTAssertTrue(RuleEngine.isPrivateOrLocalIP("10.0.1.5"))
+        XCTAssertTrue(RuleEngine.isPrivateOrLocalIP("172.16.0.1"))
+        XCTAssertTrue(RuleEngine.isPrivateOrLocalIP("172.31.255.254"))
+        XCTAssertTrue(RuleEngine.isPrivateOrLocalIP("192.168.1.1"))
+        XCTAssertTrue(RuleEngine.isPrivateOrLocalIP("100.64.0.1"))
+        XCTAssertTrue(RuleEngine.isPrivateOrLocalIP("100.127.255.254"))
+        XCTAssertTrue(RuleEngine.isPrivateOrLocalIP("169.254.10.20"))
+        XCTAssertTrue(RuleEngine.isPrivateOrLocalIP("224.0.0.251"))
+        XCTAssertTrue(RuleEngine.isPrivateOrLocalIP("fe80::1"))
+        XCTAssertTrue(RuleEngine.isPrivateOrLocalIP("fd7a:115c:a1e0::1"))
+
+        XCTAssertFalse(RuleEngine.isPrivateOrLocalIP("1.1.1.1"))
+        XCTAssertFalse(RuleEngine.isPrivateOrLocalIP("9.9.9.9"))
+        XCTAssertFalse(RuleEngine.isPrivateOrLocalIP("172.32.0.1"))
+        XCTAssertFalse(RuleEngine.isPrivateOrLocalIP("100.128.0.1"))
+        XCTAssertFalse(RuleEngine.isPrivateOrLocalIP("2606:4700:4700::1111"))
+    }
+
+    func testProcessInspectorAuditTokenCache() {
+        ProcessInspector.clearCache()
+        var token = audit_token_t()
+        var count = mach_msg_type_number_t(MemoryLayout<audit_token_t>.size / MemoryLayout<integer_t>.size)
+        let kr = withUnsafeMutablePointer(to: &token) { ptr in
+            ptr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { intPtr in
+                task_info(mach_task_self_, task_flavor_t(TASK_AUDIT_TOKEN), intPtr, &count)
+            }
+        }
+        XCTAssertEqual(kr, KERN_SUCCESS)
+        let tokenData = withUnsafeBytes(of: token) { Data($0) }
+
+        let first = ProcessInspector.inspect(auditTokenData: tokenData)
+        let second = ProcessInspector.inspect(auditTokenData: tokenData)
+        XCTAssertEqual(first.pid, getpid())
+        XCTAssertEqual(first, second)
+
+        ProcessInspector.clearCache()
+        let third = ProcessInspector.inspect(auditTokenData: tokenData)
+        XCTAssertEqual(first, third)
+    }
 }

@@ -42,6 +42,7 @@ final class WireGuardManager: ObservableObject {
 
     private let workQueue = DispatchQueue(label: "dev.drcmda.snatch.wireguard", qos: .userInitiated)
     private let stateLock = NSLock()
+    private var cachedWGQuickPath: String?
 
     private static let configDirectories = [
         "/opt/homebrew/etc/wireguard",
@@ -58,7 +59,19 @@ final class WireGuardManager: ObservableObject {
     private static let safePathEnv = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
     var wgQuickPath: String? {
-        Self.wgQuickCandidates.first { FileManager.default.isExecutableFile(atPath: $0) }
+        stateLock.lock()
+        let cached = cachedWGQuickPath
+        stateLock.unlock()
+        if let cached { return cached }
+        let found = Self.resolveWGQuickPath()
+        stateLock.lock()
+        cachedWGQuickPath = found
+        stateLock.unlock()
+        return found
+    }
+
+    private static func resolveWGQuickPath() -> String? {
+        wgQuickCandidates.first { FileManager.default.isExecutableFile(atPath: $0) }
     }
 
     var isAvailable: Bool {
@@ -70,21 +83,36 @@ final class WireGuardManager: ObservableObject {
     }
 
     init() {
+        cachedWGQuickPath = Self.resolveWGQuickPath()
         refresh()
     }
 
     func refresh() {
         workQueue.async { [weak self] in
             guard let self else { return }
+            let wgPath = Self.resolveWGQuickPath()
+            self.stateLock.lock()
+            self.cachedWGQuickPath = wgPath
+            self.stateLock.unlock()
             let discovered = self.discoverProfiles()
             let active = self.detectActiveProfile(among: discovered)
             DispatchQueue.main.async {
-                self.profiles = discovered
-                self.activeProfile = active
+                if self.profiles != discovered {
+                    self.profiles = discovered
+                }
+                if self.activeProfile != active {
+                    self.activeProfile = active
+                }
+                let nextSelected: String?
                 if let active {
-                    self.selectedProfile = active
+                    nextSelected = active
                 } else if self.selectedProfile == nil || !discovered.contains(where: { $0.name == self.selectedProfile }) {
-                    self.selectedProfile = discovered.first?.name
+                    nextSelected = discovered.first?.name
+                } else {
+                    nextSelected = self.selectedProfile
+                }
+                if self.selectedProfile != nextSelected {
+                    self.selectedProfile = nextSelected
                 }
             }
         }
@@ -242,9 +270,13 @@ final class WireGuardManager: ObservableObject {
 
     private func syncPublishedState(discovered: [WireGuardProfile], active: String?) {
         DispatchQueue.main.async {
-            self.profiles = discovered
-            self.activeProfile = active
-            if let active {
+            if self.profiles != discovered {
+                self.profiles = discovered
+            }
+            if self.activeProfile != active {
+                self.activeProfile = active
+            }
+            if let active, self.selectedProfile != active {
                 self.selectedProfile = active
             }
         }

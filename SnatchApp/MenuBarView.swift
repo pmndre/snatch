@@ -97,7 +97,11 @@ struct MenuBarView: View {
         .foregroundStyle(Pmndre.text)
         .tint(Pmndre.brand)
         .preferredColorScheme(.dark)
+        .onAppear {
+            controller.setPopoverVisible(true)
+        }
         .onDisappear {
+            controller.setPopoverVisible(false)
             hoveredMode = nil
             ModeTooltipPresenter.shared.hide()
         }
