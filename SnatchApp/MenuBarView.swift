@@ -56,6 +56,7 @@ struct MenuBarView: View {
     @State private var copyHovered = false
     @State private var blocklistHovered = false
     @State private var moreHovered = false
+    @State private var hoveredMode: FirewallMode?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -70,6 +71,7 @@ struct MenuBarView: View {
             }
 
             modeSection
+                .zIndex(20)
 
             if !controller.pendingFlows.isEmpty {
                 pendingSection
@@ -246,8 +248,21 @@ struct MenuBarView: View {
                 ),
                 title: { $0.label },
                 tintForSelection: { $0 == .allowAll ? Pmndre.warn : nil },
-                foregroundForTintedSelection: { _ in Pmndre.onAccent }
+                foregroundForTintedSelection: { _ in Pmndre.onAccent },
+                onHoverChange: { hovered in
+                    withAnimation(.easeOut(duration: 0.14)) {
+                        hoveredMode = hovered
+                    }
+                }
             )
+            .overlay(alignment: .top) {
+                if let hovered = hoveredMode {
+                    modeHoverPopup(for: hovered)
+                        .offset(y: 34)
+                        .transition(.opacity.combined(with: .offset(y: -3)))
+                        .allowsHitTesting(false)
+                }
+            }
 
             Text(modeDescription(controller.config.mode))
                 .font(.system(size: 11))
@@ -255,6 +270,86 @@ struct MenuBarView: View {
                 .lineLimit(2)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.horizontal, 2)
+        }
+    }
+
+    private func modeHoverPopup(for mode: FirewallMode) -> some View {
+        let info = modeHoverInfo(mode)
+        let accent: Color = mode == .allowAll ? Pmndre.warn : (mode == .askUser ? Pmndre.info : Pmndre.brand)
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Text(info.title)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(mode == .allowAll ? Pmndre.warn : Pmndre.text)
+                if let badge = info.badge {
+                    Text(badge)
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(accent)
+                        .padding(.horizontal, 5.5)
+                        .padding(.vertical, 1.5)
+                        .background(accent.opacity(0.14), in: Capsule())
+                }
+                Spacer(minLength: 0)
+                if mode == controller.config.mode {
+                    Text("Active")
+                        .font(.system(size: 9.5, weight: .medium))
+                        .foregroundStyle(Pmndre.faint)
+                }
+            }
+            Text(info.detail)
+                .font(.system(size: 11))
+                .foregroundStyle(Pmndre.textMuted)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Pmndre.bg.opacity(0.97), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(accent.opacity(0.38), lineWidth: 0.75)
+        )
+        .shadow(color: .black.opacity(0.5), radius: 14, x: 0, y: 8)
+    }
+
+    private func modeHoverInfo(_ mode: FirewallMode) -> (title: String, badge: String?, detail: String) {
+        switch mode {
+        case .smartGuard:
+            return (
+                "Smart Guard",
+                "Default",
+                "Signed apps run quietly. Only suspicious traffic (unsigned binaries, scripts, /tmp, Downloads, or raw IPs) pauses for Pine."
+            )
+        case .askUser:
+            return (
+                "Ask Me",
+                "No Pine",
+                "Don't use Pine? Runs the same Smart Guard filter, popping up a floating desktop alert when something suspicious tries to connect."
+            )
+        case .askPine:
+            return (
+                "Ask Pine (All)",
+                "Strict",
+                "Every unknown outbound connection pauses for your Pine agent, even from signed apps."
+            )
+        case .silentAllow:
+            return (
+                "Silent Allow",
+                "UI only",
+                "Doesn't block unknown apps; just logs them. Saved deny rules still block traffic."
+            )
+        case .silentDeny:
+            return (
+                "Silent Deny",
+                "Strict",
+                "Silently drops any unknown outbound connection that isn't explicitly allowed."
+            )
+        case .allowAll:
+            return (
+                "Bypass (Allow All)",
+                "Emergency",
+                "Turns filtering off completely and lets all outbound traffic through. Can't be enabled via MCP."
+            )
         }
     }
 
@@ -874,6 +969,7 @@ private struct FullWidthSegmentedControl<Item: Identifiable & Equatable>: View w
     let title: (Item) -> String
     var tintForSelection: ((Item.ID) -> Color?) = { _ in nil }
     var foregroundForTintedSelection: ((Item.ID) -> Color) = { _ in Pmndre.onAccent }
+    var onHoverChange: ((Item.ID?) -> Void) = { _ in }
 
     var body: some View {
         HStack(spacing: 2) {
@@ -919,7 +1015,9 @@ private struct FullWidthSegmentedControl<Item: Identifiable & Equatable>: View w
                 }
                 .buttonStyle(.plain)
                 .onHover { hovering in
-                    hoveredID = hovering ? item.id : (hoveredID == item.id ? nil : hoveredID)
+                    let next = hovering ? item.id : (hoveredID == item.id ? nil : hoveredID)
+                    hoveredID = next
+                    onHoverChange(next)
                 }
             }
         }
