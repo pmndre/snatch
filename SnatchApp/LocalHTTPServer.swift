@@ -19,6 +19,18 @@ final class LocalHTTPServer {
     private var listener: NWListener?
     private var sseClients: [UUID: NWConnection] = [:]
     private var keepaliveTimer: DispatchSourceTimer?
+    /// Hard cap on one HTTP request (headers + body), enforced both while
+    /// accumulating and against the declared Content-Length.
+    private static let maxRequestBytes = 4 * 1024 * 1024
+    /// Idle deadline for receiving complete request headers+body. Cancelled as
+    /// soon as routing begins, so long-lived SSE streams are exempt. Without it
+    /// a stalled/slow connection holds its slot forever.
+    private static let requestTimeoutSeconds: TimeInterval = 15
+    /// Cap on simultaneous pre-routing requests plus open SSE streams. Excess
+    /// connections are refused immediately instead of accumulating
+    /// timers/buffers (each pending request may hold up to maxRequestBytes).
+    private static let maxConcurrentConnections = 64
+    private var requestTimers: [ObjectIdentifier: DispatchSourceTimer] = [:]
 
     var onSSEClientCountChanged: ((Int) -> Void)?
 
@@ -67,6 +79,8 @@ final class LocalHTTPServer {
         queue.async { [weak self] in
             self?.keepaliveTimer?.cancel()
             self?.keepaliveTimer = nil
+            for (_, timer) in self?.requestTimers ?? [:] { timer.cancel() }
+            self?.requestTimers.removeAll()
             self?.listener?.cancel()
             self?.listener = nil
             for (_, conn) in self?.sseClients ?? [:] {
@@ -129,14 +143,34 @@ final class LocalHTTPServer {
     // MARK: - HTTP Connection Framing
 
     private func handleConnection(_ connection: NWConnection) {
+        // requestTimers holds pre-routing connections; sseClients holds routed
+        // streams. Both are only mutated on `queue`, as is this handler.
+        guard requestTimers.count + sseClients.count < Self.maxConcurrentConnections else {
+            connection.cancel()
+            return
+        }
         connection.start(queue: queue)
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + Self.requestTimeoutSeconds)
+        let key = ObjectIdentifier(connection)
+        timer.setEventHandler { [weak self, weak connection] in
+            self?.requestTimers.removeValue(forKey: key)?.cancel()
+            connection?.cancel()
+        }
+        requestTimers[key] = timer
+        timer.resume()
         readHTTPRequest(from: connection, buffer: Data())
+    }
+
+    private func cancelRequestTimer(for connection: NWConnection) {
+        requestTimers.removeValue(forKey: ObjectIdentifier(connection))?.cancel()
     }
 
     private func readHTTPRequest(from connection: NWConnection, buffer: Data) {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self] chunk, _, isComplete, error in
             guard let self else { return }
             if error != nil {
+                self.cancelRequestTimer(for: connection)
                 connection.cancel()
                 return
             }
@@ -146,7 +180,7 @@ final class LocalHTTPServer {
                 accumulated.append(chunk)
             }
 
-            if accumulated.count > 4 * 1024 * 1024 {
+            if accumulated.count > Self.maxRequestBytes {
                 self.sendResponse(connection, status: "413 Payload Too Large", contentType: "text/plain", body: Data("Payload too large".utf8))
                 return
             }
@@ -160,6 +194,7 @@ final class LocalHTTPServer {
 
                 let lines = headerText.components(separatedBy: "\r\n")
                 guard let requestLine = lines.first else {
+                    self.cancelRequestTimer(for: connection)
                     connection.cancel()
                     return
                 }
@@ -182,12 +217,26 @@ final class LocalHTTPServer {
                     }
                 }
 
-                let contentLength = Int(headers["content-length"] ?? "0") ?? 0
+                // Validate Content-Length strictly: a negative or oversized value must
+                // never reach the body slice below (negative traps the process).
+                var contentLength = 0
+                if let rawCL = headers["content-length"] {
+                    guard let parsed = Int(rawCL), parsed >= 0 else {
+                        self.sendResponse(connection, status: "400 Bad Request", contentType: "text/plain", body: Data("Invalid Content-Length".utf8))
+                        return
+                    }
+                    guard parsed <= Self.maxRequestBytes else {
+                        self.sendResponse(connection, status: "413 Payload Too Large", contentType: "text/plain", body: Data("Payload too large".utf8))
+                        return
+                    }
+                    contentLength = parsed
+                }
                 let bodyStart = headerRange.upperBound
                 let availableBody = accumulated.count - bodyStart
 
                 if availableBody < contentLength {
                     if isComplete {
+                        self.cancelRequestTimer(for: connection)
                         connection.cancel()
                         return
                     }
@@ -195,12 +244,18 @@ final class LocalHTTPServer {
                     return
                 }
 
+                guard bodyStart + contentLength <= accumulated.count else {
+                    self.cancelRequestTimer(for: connection)
+                    connection.cancel()
+                    return
+                }
                 let body = Data(accumulated[bodyStart..<(bodyStart + contentLength)])
                 self.routeRequest(connection: connection, method: method, path: path, headers: headers, body: body)
                 return
             }
 
             if isComplete {
+                self.cancelRequestTimer(for: connection)
                 connection.cancel()
             } else {
                 self.readHTTPRequest(from: connection, buffer: accumulated)
@@ -215,6 +270,9 @@ final class LocalHTTPServer {
         headers: [String: String],
         body: Data
     ) {
+        // Request fully received: the idle deadline no longer applies
+        // (in particular, long-lived SSE streams routed from here are exempt).
+        cancelRequestTimer(for: connection)
         if method == "GET" && path == "/health" {
             let payload = Data("{\"ok\":true,\"service\":\"snatch\"}\n".utf8)
             sendResponse(connection, status: "200 OK", contentType: "application/json", body: payload)
@@ -294,6 +352,9 @@ final class LocalHTTPServer {
     }
 
     private func sendResponse(_ connection: NWConnection, status: String, contentType: String, body: Data) {
+        // Terminal for this connection (Connection: close): release its
+        // pre-routing slot immediately instead of at timer fire.
+        cancelRequestTimer(for: connection)
         let headers = """
         HTTP/1.1 \(status)\r
         Content-Type: \(contentType)\r

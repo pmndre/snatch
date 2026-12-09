@@ -6,6 +6,13 @@ final class ExtensionClient: NSObject, SnatchHostXPCProtocol {
     private let queue = DispatchQueue(label: "dev.drcmda.snatch.xpcclient")
     private var connection: NSXPCConnection?
     private var reconnectScheduled = false
+    private var reconnectAttempt = 0
+
+    /// Exponential reconnect delay: 3s, 6s, 12s, 24s, 48s, then capped at 60s.
+    /// Without backoff, a machine with no extension activated retries every 3s forever.
+    static func reconnectDelaySeconds(attempt: Int) -> TimeInterval {
+        min(3.0 * pow(2.0, Double(max(0, attempt))), 60.0)
+    }
 
     var onConnectionStateChanged: ((Bool) -> Void)?
     var onPendingFlowReceived: ((PendingFlow) -> Void)?
@@ -73,6 +80,9 @@ final class ExtensionClient: NSObject, SnatchHostXPCProtocol {
 
         proxy?.registerHost { [weak self] ok in
             self?.logger.info("Registered with System Extension: \(ok)")
+            if ok {
+                self?.queue.async { self?.reconnectAttempt = 0 }
+            }
             self?.notifyConnected(ok)
         }
     }
@@ -80,7 +90,9 @@ final class ExtensionClient: NSObject, SnatchHostXPCProtocol {
     private func scheduleReconnect() {
         guard !reconnectScheduled else { return }
         reconnectScheduled = true
-        queue.asyncAfter(deadline: .now() + 3.0) { [weak self] in
+        let delay = Self.reconnectDelaySeconds(attempt: reconnectAttempt)
+        reconnectAttempt += 1
+        queue.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self else { return }
             self.reconnectScheduled = false
             guard self.connection == nil else { return }
@@ -148,7 +160,14 @@ final class ExtensionClient: NSObject, SnatchHostXPCProtocol {
             return
         }
         queue.async { [weak self] in
-            self?.proxy()?.submitDecision(data) { ok in
+            // Complete promptly when disconnected: previously a nil proxy meant
+            // the completion was silently dropped and callers blocked on a
+            // full timeout (2s per decision, 40s for a dead-XPC batch of 20).
+            guard let proxy = self?.proxy() else {
+                completion?(false)
+                return
+            }
+            proxy.submitDecision(data) { ok in
                 completion?(ok)
             }
         }

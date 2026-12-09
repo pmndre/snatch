@@ -315,3 +315,106 @@ public enum DNSWireParser {
         return nil
     }
 }
+
+// MARK: - Filter Peek Accumulation (split TLS ClientHello / HTTP request head)
+
+public enum PeekAccumulation {
+    /// Total bytes the filter will buffer while peeking for SNI/Host.
+    public static let maxPeekBytes = 4096
+    /// Max outbound chunks examined per flow before deciding without a hostname.
+    /// Bounds the stall for flows that trickle bytes or never produce a parseable
+    /// ClientHello/HTTP head: after this many chunks we decide on whatever we have
+    /// (plus DNS-cache attribution), exactly as the single-chunk peek did before.
+    public static let maxPeekChunks = 8
+
+    /// Splices a newly delivered chunk into the accumulated peek buffer by offset.
+    /// `readOffset` is the framework's readBytesStartOffset for the chunk: bytes
+    /// before it are already buffered (re-delivered overlap is dropped), bytes at
+    /// or after the current end are appended.
+    public static func splicedBuffer(existing: Data, chunk: Data, readOffset: Int) -> Data {
+        guard readOffset >= 0 else { return existing }
+        if readOffset >= existing.count {
+            return existing + chunk
+        }
+        let overlap = existing.count - readOffset
+        guard chunk.count > overlap else { return existing }
+        return existing + chunk.dropFirst(overlap)
+    }
+
+    /// Returns true only when `buffer` could still become a complete TLS ClientHello
+    /// or HTTP request head if more outbound chunks arrive. Non-TLS / non-HTTP
+    /// traffic (SSH, raw TCP, custom binary protocols) returns false so it is
+    /// decided immediately on chunk 1 with zero bytes leaked onto the wire.
+    public static func couldBeIncompleteProtocolHeader(_ buffer: Data) -> Bool {
+        guard !buffer.isEmpty else { return true }
+        return couldBeIncompleteTLSClientHello(buffer) || couldBeIncompleteHTTPRequest(buffer)
+    }
+
+    private static func couldBeIncompleteTLSClientHello(_ buffer: Data) -> Bool {
+        let bytes = [UInt8](buffer)
+        // Byte 0: TLS Handshake record content type (0x16)
+        guard bytes[0] == 0x16 else { return false }
+        // Byte 1: TLS record major version (0x03 covers SSL 3.0 through TLS 1.3)
+        if bytes.count >= 2, bytes[1] != 0x03 { return false }
+        // Byte 2: TLS record minor version (0x00 .. 0x04)
+        if bytes.count >= 3, bytes[2] > 0x04 { return false }
+        // Byte 5: HandshakeType ClientHello (0x01)
+        if bytes.count >= 6, bytes[5] != 0x01 { return false }
+        // If we already hold the full first TLS record and SNI extraction returned nil,
+        // more chunks cannot reveal an SNI in this record.
+        if bytes.count >= 5 {
+            let recordLen = (Int(bytes[3]) << 8) | Int(bytes[4])
+            if recordLen == 0 || bytes.count >= 5 + recordLen {
+                return false
+            }
+        }
+        return true
+    }
+
+    private static let httpMethodPrefixes: [String] = [
+        "GET ", "POST ", "PUT ", "DELETE ", "HEAD ", "OPTIONS ", "PATCH ", "CONNECT "
+    ]
+
+    private static func couldBeIncompleteHTTPRequest(_ buffer: Data) -> Bool {
+        for b in buffer {
+            let ok = (b >= 0x20 && b <= 0x7E) || b == 0x0D || b == 0x0A || b == 0x09
+            if !ok { return false }
+        }
+        guard let text = String(data: buffer, encoding: .ascii) else { return false }
+        if text.contains("\r\n\r\n") || text.contains("\n\n") {
+            return false
+        }
+        return httpMethodPrefixes.contains { method in
+            text.hasPrefix(method) || method.hasPrefix(text)
+        }
+    }
+
+    /// Whether another peek round is worthwhile: nothing parsed yet (caller checks),
+    /// the buffer grew on this call (prevents spin-loops on re-delivered buffers),
+    /// bytes still look like an incomplete TLS ClientHello or HTTP request head,
+    /// and both buffer size and chunk count remain under their caps.
+    public static func shouldContinuePeeking(buffer: Data, growth: Int, chunkCount: Int) -> Bool {
+        growth > 0
+            && buffer.count < maxPeekBytes
+            && chunkCount < maxPeekChunks
+            && couldBeIncompleteProtocolHeader(buffer)
+    }
+}
+
+// MARK: - RFC 1035 TCP Framing (2-byte length prefix)
+
+public enum DNSMessageFramer {
+    /// Extracts the first complete length-prefixed message from `buffer`, if present.
+    /// Returns nil when fewer than 2 (length) or 2+length (payload) bytes are buffered.
+    /// Callers must drain repeatedly: a buffer arrived from readData may contain
+    /// several pipelined messages, and waiting for the next read before answering
+    /// the ones already buffered stalls clients that pipeline and then wait.
+    public static func nextMessage(in buffer: Data) -> (message: Data, remaining: Data)? {
+        guard buffer.count >= 2 else { return nil }
+        let length = (Int(buffer[buffer.startIndex]) << 8) | Int(buffer[buffer.startIndex + 1])
+        guard buffer.count >= 2 + length else { return nil }
+        let message = Data(buffer[buffer.startIndex + 2 ..< buffer.startIndex + 2 + length])
+        let remaining = Data(buffer.dropFirst(2 + length))
+        return (message, remaining)
+    }
+}

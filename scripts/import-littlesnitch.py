@@ -10,6 +10,7 @@ import ipaddress
 import json
 import os
 import sys
+import tempfile
 import urllib.request
 import uuid
 from datetime import datetime, timezone
@@ -342,6 +343,26 @@ def dedup_key(rule):
     )
 
 
+def write_json_atomic(path, obj):
+    """Write JSON via a same-directory temp file + os.replace, so a crash or
+    full disk mid-write can never truncate rules.json/config.json."""
+    directory = os.path.dirname(path) or "."
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".tmp-", suffix=".json")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(obj, fh, indent=2, sort_keys=True)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def reload_snatch():
     if not os.path.exists(TOKEN_PATH):
         return None
@@ -380,14 +401,25 @@ def main():
     dns_exceptions = collect_dns_exceptions(raw)
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    # Preserve non-imported rules (user / pine rules) and replace prior littlesnitch-import rules cleanly
+    # Preserve non-imported rules (user / pine rules) and replace prior littlesnitch-import rules cleanly.
+    # Fail closed: a malformed existing rules.json aborts the import untouched
+    # rather than silently resetting the rule set to [] and overwriting it.
     preserved = []
     if os.path.exists(RULES_PATH):
         try:
-            all_existing = json.load(open(RULES_PATH, "r", encoding="utf-8"))
+            with open(RULES_PATH, "r", encoding="utf-8") as fh:
+                all_existing = json.load(fh)
+            if not isinstance(all_existing, list) or not all(
+                isinstance(r, dict) and all(k in r for k in ("action", "process", "host"))
+                for r in all_existing
+            ):
+                raise ValueError("expected a list of rule objects with action/process/host")
             preserved = [r for r in all_existing if r.get("createdBy") != "littlesnitch-import"]
-        except Exception:
-            preserved = []
+        except Exception as exc:
+            raise SystemExit(
+                f"Refusing to import: existing {RULES_PATH} is unreadable ({exc}). "
+                "Fix or remove it manually; leaving it untouched."
+            )
 
     seen = {dedup_key(r) for r in preserved}
     imported = []
@@ -418,9 +450,12 @@ def main():
             continue
 
         host_targets, has_port_range = extract_host_targets(lr)
-        if has_port_range and action == "deny":
+        if has_port_range:
+            # Ranges are unrepresentable in Snatch's HostMatcher. Skipping is the
+            # only safe option: widening a deny over-blocks every port, widening
+            # an allow permits every port.
             warnings.append(
-                f"Skipped port-range deny rule ({lr.get('process')} ports={lr.get('ports')}) to avoid over-blocking all ports"
+                f"Skipped port-range {action} rule ({lr.get('process')} ports={lr.get('ports')}) to avoid widening it to all ports"
             )
             skipped += 1
             continue
@@ -467,8 +502,7 @@ def main():
 
     os.makedirs(SNATCH_DIR, exist_ok=True)
     merged = preserved + imported
-    with open(RULES_PATH, "w", encoding="utf-8") as fh:
-        json.dump(merged, fh, indent=2, sort_keys=True)
+    write_json_atomic(RULES_PATH, merged)
     print(f"Wrote {len(merged)} total rules to {RULES_PATH}")
 
     # Merge DNS encryption exceptions into config.json's dns.bypassLocalDomains
@@ -484,8 +518,7 @@ def main():
                     added_dns.append(d)
             if added_dns:
                 dns["bypassLocalDomains"] = bypass
-                with open(CONFIG_PATH, "w", encoding="utf-8") as fh:
-                    json.dump(cfg, fh, indent=2, sort_keys=True)
+                write_json_atomic(CONFIG_PATH, cfg)
                 print(f"Added DNS bypass domain(s) to {CONFIG_PATH}: {', '.join(added_dns)}")
         except Exception as exc:
             print(f"Warning: could not update {CONFIG_PATH}: {exc}", file=sys.stderr)

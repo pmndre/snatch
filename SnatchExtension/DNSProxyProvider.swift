@@ -6,6 +6,9 @@ import os.log
 final class DNSProxyProvider: NEDNSProxyProvider {
     private let logger = Logger(subsystem: SharedConstants.extensionBundleID, category: "dns")
     private let workQueue = DispatchQueue(label: "dev.drcmda.snatch.dns.work", attributes: .concurrent)
+    /// Bounds concurrent upstream queries (tasks + NWConnections) so a query
+    /// flood cannot exhaust extension resources. Released in finishQuery.
+    private let upstreamLimiter = UpstreamQueryLimiter(limit: SharedConstants.maxConcurrentUpstreamDNS)
     private lazy var dohSession: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 5.0
@@ -114,37 +117,12 @@ final class DNSProxyProvider: NEDNSProxyProvider {
         remoteEndpoint: Network.NWEndpoint,
         process: ProcessIdentity
     ) {
-        flow.readData { [weak self] chunk, error in
-            guard let self else { return }
-            if let error {
-                flow.closeReadWithError(error)
-                flow.closeWriteWithError(error)
-                return
-            }
-            guard let chunk, !chunk.isEmpty else {
-                flow.closeReadWithError(nil)
-                flow.closeWriteWithError(nil)
-                return
-            }
-
-            var accumulated = buffer
-            accumulated.append(chunk)
-
-            guard accumulated.count >= 2 else {
-                self.readNextTCPMessage(from: flow, buffer: accumulated, remoteEndpoint: remoteEndpoint, process: process)
-                return
-            }
-
-            let msgLen = (Int(accumulated[0]) << 8) | Int(accumulated[1])
-            guard accumulated.count >= 2 + msgLen else {
-                self.readNextTCPMessage(from: flow, buffer: accumulated, remoteEndpoint: remoteEndpoint, process: process)
-                return
-            }
-
-            let queryData = Data(accumulated[2..<(2 + msgLen)])
-            let remaining = Data(accumulated.dropFirst(2 + msgLen))
-
-            self.resolveQuery(queryData, originalEndpoint: remoteEndpoint, process: process) { responseData in
+        // Drain first: pipelined clients may already have sent several complete
+        // messages in one segment. Answering buffered messages only after the
+        // next readData would stall until the client sends something else.
+        if let (queryData, remaining) = DNSMessageFramer.nextMessage(in: buffer) {
+            resolveQuery(queryData, originalEndpoint: remoteEndpoint, process: process) { [weak self] responseData in
+                guard let self else { return }
                 guard let responseData else {
                     flow.closeReadWithError(nil)
                     flow.closeWriteWithError(nil)
@@ -164,6 +142,25 @@ final class DNSProxyProvider: NEDNSProxyProvider {
                     self.readNextTCPMessage(from: flow, buffer: remaining, remoteEndpoint: remoteEndpoint, process: process)
                 }
             }
+            return
+        }
+
+        flow.readData { [weak self] chunk, error in
+            guard let self else { return }
+            if let error {
+                flow.closeReadWithError(error)
+                flow.closeWriteWithError(error)
+                return
+            }
+            guard let chunk, !chunk.isEmpty else {
+                flow.closeReadWithError(nil)
+                flow.closeWriteWithError(nil)
+                return
+            }
+
+            var accumulated = buffer
+            accumulated.append(chunk)
+            self.readNextTCPMessage(from: flow, buffer: accumulated, remoteEndpoint: remoteEndpoint, process: process)
         }
     }
 
@@ -195,6 +192,23 @@ final class DNSProxyProvider: NEDNSProxyProvider {
                 latencyMs: latencyMs
             ))
             completion(blocked)
+            return
+        }
+
+        // Bound concurrent upstream work (all paths below funnel through
+        // finishQuery, which releases). Blocked queries above never acquire.
+        guard upstreamLimiter.acquire() else {
+            let latencyMs = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
+            ExtensionCore.shared.recordDNS(DNSLogEntry(
+                domain: domain,
+                queryType: qtype,
+                process: process,
+                action: "error",
+                upstream: "upstream_limit_exceeded",
+                resolvedIPs: [],
+                latencyMs: latencyMs
+            ))
+            completion(nil)
             return
         }
 
@@ -278,6 +292,8 @@ final class DNSProxyProvider: NEDNSProxyProvider {
         responseData: Data?,
         completion: @escaping (Data?) -> Void
     ) {
+        // Every acquired upstream query funnels through here exactly once.
+        upstreamLimiter.release()
         let latencyMs = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
         var resolvedIPs: [String] = []
         if let responseData {

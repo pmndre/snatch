@@ -18,6 +18,64 @@ public enum BlocklistError: LocalizedError {
     }
 }
 
+/// Bounded accumulator for streaming downloads: once `limit` bytes have been
+/// accepted, further chunks are refused and buffered data is dropped, so a
+/// hostile or broken list server cannot grow memory without bound before any
+/// size check runs. Internal (not private) so tests can exercise the cap.
+final class CappedDataCollector {
+    let limit: Int
+    private(set) var data = Data()
+    private(set) var exceededLimit = false
+
+    init(limit: Int) {
+        self.limit = limit
+    }
+
+    /// Returns false once the cap is exceeded (caller should cancel the task).
+    @discardableResult
+    func append(_ chunk: Data) -> Bool {
+        guard !exceededLimit else { return false }
+        guard data.count + chunk.count <= limit else {
+            exceededLimit = true
+            data.removeAll()
+            return false
+        }
+        data.append(chunk)
+        return true
+    }
+}
+
+/// URLSession delegate that streams a response body into a CappedDataCollector,
+/// cancelling the task the moment the cap is exceeded.
+final class BlocklistDownloadDelegate: NSObject, URLSessionDataDelegate {
+    let semaphore = DispatchSemaphore(value: 0)
+    let collector: CappedDataCollector
+    private(set) var httpStatus: Int?
+    private(set) var error: Error?
+
+    init(collector: CappedDataCollector) {
+        self.collector = collector
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                    didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        httpStatus = (response as? HTTPURLResponse)?.statusCode
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        if !collector.append(data) {
+            dataTask.cancel()
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        self.error = error
+        semaphore.signal()
+    }
+}
+
 /// Manages open-source DNS blocklist subscriptions (HaGeZi, OISD, or custom URLs).
 /// Caches normalized domain lists under ~/.config/snatch/blocklists/ and pushes a
 /// compact merged newline-delimited UTF-8 payload to the System Extension over XPC.
@@ -25,7 +83,12 @@ final class BlocklistManager: ObservableObject {
     private let logger = Logger(subsystem: SharedConstants.appBundleID, category: "blocklists")
     private let ruleStore: RuleStore
     private let cacheDir: URL
-    private let workQueue = DispatchQueue(label: "dev.drcmda.snatch.blocklists", qos: .utility)
+    /// Downloads/refreshes. Concurrent so a long download (semaphore wait up to
+    /// 50s per list) cannot head-of-line block rebuilds behind it.
+    private let workQueue = DispatchQueue(label: "dev.drcmda.snatch.blocklists", qos: .utility, attributes: .concurrent)
+    /// Serializes payload rebuilds (merge + push to extension) so concurrent
+    /// rebuild requests cannot push out-of-order payloads.
+    private let rebuildQueue = DispatchQueue(label: "dev.drcmda.snatch.blocklists.rebuild", qos: .utility)
     private let stateLock = NSLock()
     private var refreshTimer: Timer?
 
@@ -51,9 +114,7 @@ final class BlocklistManager: ObservableObject {
         self.subscriptions = initialSubs
 
         // Load any previously cached lists immediately so protection is instant on launch.
-        workQueue.async { [weak self] in
-            self?.rebuildMergedPayload()
-        }
+        scheduleRebuild()
     }
 
     func startAutoRefresh() {
@@ -109,9 +170,7 @@ final class BlocklistManager: ObservableObject {
         if needsDownload {
             refreshEnabled(force: false)
         } else {
-            workQueue.async { [weak self] in
-                self?.rebuildMergedPayload()
-            }
+            scheduleRebuild()
         }
         return updated
     }
@@ -176,9 +235,7 @@ final class BlocklistManager: ObservableObject {
         DispatchQueue.main.async {
             self.subscriptions = updated
         }
-        workQueue.async { [weak self] in
-            self?.rebuildMergedPayload()
-        }
+        scheduleRebuild()
         return updated
     }
 
@@ -243,38 +300,35 @@ final class BlocklistManager: ObservableObject {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 20
         cfg.timeoutIntervalForResource = 45
-        let session = URLSession(configuration: cfg)
+        // Stream with a hard cap: the previous dataTask-then-check path buffered
+        // the entire body in memory before the 25 MB limit was ever applied.
+        let collector = CappedDataCollector(limit: Self.maxDownloadBytes)
+        let delegate = BlocklistDownloadDelegate(collector: collector)
+        let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
         defer { session.invalidateAndCancel() }
 
         var request = URLRequest(url: url)
         request.setValue("Snatch/0.3 (+https://github.com/pmndre/snatch)", forHTTPHeaderField: "User-Agent")
 
-        let sem = DispatchSemaphore(value: 0)
-        var fetchedData: Data?
-        var fetchedResp: URLResponse?
-        var fetchErr: Error?
+        let task = session.dataTask(with: request)
+        task.resume()
 
-        session.dataTask(with: request) { data, response, error in
-            fetchedData = data
-            fetchedResp = response
-            fetchErr = error
-            sem.signal()
-        }.resume()
-
-        if sem.wait(timeout: .now() + 50) == .timedOut {
+        if delegate.semaphore.wait(timeout: .now() + 50) == .timedOut {
+            task.cancel()
             throw BlocklistError.downloadFailed("Download timed out")
         }
-        if let fetchErr {
+        if collector.exceededLimit {
+            throw BlocklistError.downloadFailed("List exceeds 25 MB limit")
+        }
+        if let fetchErr = delegate.error {
             throw BlocklistError.downloadFailed(fetchErr.localizedDescription)
         }
-        if let http = fetchedResp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-            throw BlocklistError.downloadFailed("HTTP \(http.statusCode)")
+        if let status = delegate.httpStatus, !(200...299).contains(status) {
+            throw BlocklistError.downloadFailed("HTTP \(status)")
         }
-        guard let data = fetchedData, !data.isEmpty else {
+        let data = collector.data
+        guard !data.isEmpty else {
             throw BlocklistError.downloadFailed("Empty response")
-        }
-        guard data.count <= Self.maxDownloadBytes else {
-            throw BlocklistError.downloadFailed("List exceeds 25 MB limit")
         }
         guard let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
             throw BlocklistError.downloadFailed("Unreadable text encoding")
@@ -291,8 +345,23 @@ final class BlocklistManager: ObservableObject {
         return domains.count
     }
 
+    /// Synchronous rebuild on the serial rebuild queue (used by refreshEnabled,
+    /// which needs the resulting count for its completion callback).
     @discardableResult
     private func rebuildMergedPayload() -> Int {
+        rebuildQueue.sync { performRebuild() }
+    }
+
+    /// Fire-and-forget rebuild for external triggers; never queues behind a
+    /// long download on workQueue.
+    private func scheduleRebuild() {
+        rebuildQueue.async { [weak self] in
+            _ = self?.performRebuild()
+        }
+    }
+
+    /// Must only run on rebuildQueue.
+    private func performRebuild() -> Int {
         let subs = ruleStore.currentConfig().dns.subscriptions
         var merged = Set<String>()
 

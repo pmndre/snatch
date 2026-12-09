@@ -97,10 +97,7 @@ Snatch checks `/opt/homebrew/etc/wireguard/`, `/usr/local/etc/wireguard/`, and `
   ```bash
   python3 scripts/patch-mullvad-wg.py ~/Downloads/ch-zrh-wg-001.conf /opt/homebrew/etc/wireguard/mullvad-zrh.conf
   ```
-- **Toggle without a password prompt (optional):** Toggling the VPN from the menu bar normally prompts for Touch ID or your admin password. For instant passwordless toggling from both the menu bar and Pine (`snatch_set_vpn`), install this scoped `/etc/sudoers.d/snatch-wireguard` rule:
-  ```bash
-  printf 'Defaults!/opt/homebrew/bin/wg-quick secure_path="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"\n%%admin ALL=(root) NOPASSWD: /opt/homebrew/bin/wg-quick up *, /opt/homebrew/bin/wg-quick down *\n' | sudo tee /etc/sudoers.d/snatch-wireguard >/dev/null && sudo chmod 0440 /etc/sudoers.d/snatch-wireguard && sudo visudo -cf /etc/sudoers.d/snatch-wireguard
-  ```
+- **Password prompts are deliberate:** Toggling the VPN from the menu bar prompts for Touch ID or your admin password each time. Don't grant passwordless sudo for `wg-quick` (such as a `/etc/sudoers.d/` rule allowing `wg-quick up *`). WireGuard config files can contain `PreUp`/`PostUp` hooks that run as root, and Homebrew's WireGuard config directory is user-writable, so any local process could drop a config file and escalate to root. Because of that, the MCP `snatch_set_vpn` tool fails closed (`sudoNotConfigured`) and agents can't toggle the VPN without your interactive approval in the menu bar. If you previously added `/etc/sudoers.d/snatch-wireguard`, remove it.
 
 ## Importing Little Snitch 6 Rules
 

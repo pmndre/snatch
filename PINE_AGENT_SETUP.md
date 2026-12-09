@@ -5,7 +5,7 @@ Hand this document to `main` to create and wire up a dedicated `snatch` firewall
 ## How Smart Guard Works (Why It Never Floods Pine)
 
 Snatch defaults to **`smart_guard`** mode (3 tiers):
-- **Tier 1 (Fast-path, 0ms, no events):** Existing/imported rules, Apple platform binaries, loopback, LAN/Tailscale CGNAT (`100.64.0.0/10`), Snatch, and Pine itself (`node .../pine/bin/pine.js`, `~/.pine/`, Pine desktop).
+- **Tier 1 (Fast-path, 0ms, no events):** Existing/imported rules, non-script Apple platform binaries, loopback, LAN/Tailscale CGNAT (`100.64.0.0/10`), Snatch, and Pine itself (binaries inside `Pine.app`, or helpers whose kernel-reported responsible app is `Pine.app`; command lines and `~/.pine/` paths don't qualify). System shells and interpreters (`/usr/bin/curl`, `/bin/bash`, `osascript`, etc.) aren't Tier 1 even though they're platform binaries, so they fall through to Tier 3.
 - **Tier 2 (Silent Allow + Quiet Async Audit):** Signed apps in `/Applications` (and signed VPN extensions like Tailscale) on standard ports flow immediately with **zero pausing**. Each newly seen `(app, base_domain)` is deduplicated and sent quietly in an `audit_digest` SSE event (max once every 45s) so the agent can curate rules or block telemetry in the background.
 - **Tier 3 (Pause & Ask Pine — high signal only):** Only genuinely suspicious outbound flows pause and fire `pending_batch`:
   - Unsigned or ad-hoc signed binaries
@@ -67,7 +67,7 @@ Have the `snatch` agent call `set_notifications` with `enabled: false` so Pine s
 ## 5. Available Snatch MCP Tools (16 tools)
 
 - **Read-only (`readOnlyHint: true`):** `snatch_status` (includes `vpn` and `dns_subscriptions` status), `snatch_list_pending`, `snatch_list_rules`, `snatch_recent_connections`, `snatch_recent_dns`, `snatch_inspect_process`.
-- **Mutating (`readOnlyHint: false`):** `snatch_decide_batch`, `snatch_decide_flow`, `snatch_add_rule`, `snatch_remove_rule`, `snatch_dns_block` (unblocking also allowlists over subscribed lists), `snatch_dns_subscriptions` (`list` | `enable` | `disable` | `add` | `remove` | `refresh`), `snatch_set_dns_upstream`, `snatch_set_mode` (`smart_guard` | `ask_pine` | `silent_allow` | `silent_deny`), `snatch_reload_rules`, `snatch_set_vpn` (`{enabled, profile?}` for toggling discovered WireGuard VPN profiles).
+- **Mutating (`readOnlyHint: false`):** `snatch_decide_batch`, `snatch_decide_flow`, `snatch_add_rule`, `snatch_remove_rule`, `snatch_dns_block` (unblocking also allowlists over subscribed lists), `snatch_dns_subscriptions` (`list` | `enable` | `disable` | `add` | `remove` | `refresh`), `snatch_set_dns_upstream`, `snatch_set_mode` (`smart_guard` | `ask_pine` | `silent_deny`; bypass modes `silent_allow` and `allow_all` are UI-only), `snatch_reload_rules`, `snatch_set_vpn` (`{enabled, profile?}` for toggling discovered WireGuard VPN profiles).
 
 ## 6. `AGENTS.md` for the `snatch` Agent
 

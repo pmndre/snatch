@@ -779,11 +779,19 @@ struct MenuBarView: View {
                 }
                 Divider()
                 Button(copiedTokenFeedback ? "Token Copied!" : "Copy Auth Token") {
+                    let token = controller.ruleStore.bearerToken
                     NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(controller.ruleStore.bearerToken, forType: .string)
+                    NSPasteboard.general.setString(token, forType: .string)
                     copiedTokenFeedback = true
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
                         copiedTokenFeedback = false
+                    }
+                    // The pasteboard is world-readable to every app on the
+                    // system; expire the secret from it (only if still ours).
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 60) {
+                        if NSPasteboard.general.string(forType: .string) == token {
+                            NSPasteboard.general.clearContents()
+                        }
                     }
                 }
                 Button("Open Config Folder") {

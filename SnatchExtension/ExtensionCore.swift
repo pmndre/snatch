@@ -391,7 +391,10 @@ final class ExtensionCore: NSObject, NSXPCListenerDelegate, SnatchExtensionXPCPr
             }
 
             let now = Date()
-            let pendingID = "flow-\(UUID().uuidString.prefix(8).lowercased())"
+            var pendingID = SharedConstants.makePendingFlowID()
+            while self.pendingByID[pendingID] != nil {
+                pendingID = SharedConstants.makePendingFlowID()
+            }
             let pending = PendingFlow(
                 id: pendingID,
                 createdAt: now,
@@ -539,6 +542,14 @@ final class ExtensionCore: NSObject, NSXPCListenerDelegate, SnatchExtensionXPCPr
     func recordConnection(_ event: ConnectionEvent) {
         stateQueue.async { [weak self] in
             guard let self else { return }
+            // Observability for the deliberate fail-open paths: a suspicious flow
+            // was allowed only because no agent was connected to decide it. The
+            // connection event already carries the reason; surface it in the
+            // system log at warning level so fail-open windows are greppable.
+            if let reason = event.reason,
+               reason.hasPrefix("smart_guard_no_agent") || reason == "ask_pine_no_agent_connected" {
+                self.logger.warning("Failing open with no agent connected: \(reason, privacy: .public) proc=\(event.process.name) target=\(event.remoteHostname ?? event.remoteIP):\(event.remotePort)")
+            }
             if event.action.contains("allowed") {
                 self.stats.totalAllowed += 1
             } else {

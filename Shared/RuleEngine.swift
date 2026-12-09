@@ -98,7 +98,16 @@ public enum RuleEngine {
         }
 
         // 3. Optional baseline: allow Apple platform binaries unless explicitly denied above.
-        if config.allowApplePlatformBinaries && process.isPlatformBinary && process.teamID == nil {
+        // Exclude system shells/script interpreters (curl, bash, python3, osascript, ...)
+        // and binaries executed from suspicious user-writable locations (/tmp, Downloads, ...)
+        // so Smart Guard still pauses & asks on them, while letting routine Apple system
+        // daemons (including UDP / non-standard-port daemons like APNs, FaceTime, iCloud)
+        // stay on the 0ms fast path.
+        if config.allowApplePlatformBinaries
+            && process.isPlatformBinary
+            && process.teamID == nil
+            && !isScriptOrShell(process)
+            && !isSuspiciousExecutionPath(process.path) {
             return RuleEvaluationResult(action: .allow, reason: "apple_platform_binary")
         }
 
@@ -119,7 +128,11 @@ public enum RuleEngine {
     }
 
     public static func validateMCPModeChange(_ mode: FirewallMode) throws {
-        if mode == .allowAll {
+        // silent_allow is bypass-equivalent (every unknown flow allowed; only
+        // explicit deny rules still bite), so both bypass
+        // modes are local-UI-only. silent_deny (incident lockdown) and the
+        // interactive modes remain MCP-switchable.
+        if mode == .allowAll || mode == .silentAllow {
             throw GuardrailError.mcpModeForbidden(mode)
         }
     }
@@ -163,13 +176,78 @@ public enum RuleEngine {
         return h == p
     }
 
+    /// Two-label public suffixes whose registrable domain is three labels deep
+    /// (e.g. `example.co.uk` under `co.uk`), plus well-known private-app suffixes
+    /// where each registrable name can be registered by anyone (`foo.github.io`).
+    /// This is a curated subset of the Public Suffix List, not the full PSL: the
+    /// invariant it guarantees is that we never emit `*.<public suffix>` itself.
+    private static let twoLabelPublicSuffixes: Set<String> = [
+        // ccTLD second-level registrations
+        "co.uk", "org.uk", "ac.uk", "gov.uk", "sch.uk", "me.uk", "net.uk",
+        "com.au", "net.au", "org.au", "edu.au", "gov.au",
+        "co.nz", "org.nz", "net.nz", "ac.nz",
+        "com.br", "org.br", "net.br",
+        "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn",
+        "co.jp", "or.jp", "ne.jp", "ac.jp",
+        "co.kr", "or.kr", "ac.kr",
+        "com.tw", "org.tw", "com.hk", "org.hk",
+        "co.in", "com.in", "org.in", "ac.in",
+        "com.mx", "com.ar", "com.sg", "com.my", "co.id", "or.id",
+        "com.ph", "com.vn", "com.pl", "com.tr", "com.ua", "net.ua",
+        "co.za", "org.za", "ac.za", "com.eg", "com.ng", "com.pk", "com.bd",
+        // anyone-can-register private suffixes
+        "github.io", "gitlab.io", "bitbucket.io",
+        "herokuapp.com", "vercel.app", "netlify.app", "pages.dev",
+        "web.app", "firebaseapp.com", "appspot.com",
+        "azurewebsites.net", "cloudfront.net",
+    ]
+
+    /// Three-label public suffixes whose registrable domain is four labels deep
+    /// (e.g. `mybucket.s3.amazonaws.com` under `s3.amazonaws.com`).
+    private static let threeLabelPublicSuffixes: Set<String> = [
+        "s3.amazonaws.com",
+    ]
+
+    /// Number of trailing labels that form the registrable domain for `parts`:
+    /// 4 for known three-label public suffixes, 3 for known two-label public
+    /// suffixes, else 2.
+    private static func registrableLabelCount(_ parts: [Substring]) -> Int {
+        guard parts.count >= 2 else { return parts.count }
+        if parts.count >= 3 {
+            let lastThree = "\(parts[parts.count - 3]).\(parts[parts.count - 2]).\(parts[parts.count - 1])"
+            if threeLabelPublicSuffixes.contains(lastThree) {
+                return 4
+            }
+        }
+        let lastTwo = "\(parts[parts.count - 2]).\(parts[parts.count - 1])"
+        return twoLabelPublicSuffixes.contains(lastTwo) ? 3 : 2
+    }
+
+    /// The registrable domain of a hostname, suffix-aware:
+    /// "api.example.co.uk" -> "example.co.uk", "a.b.c.example.com" -> "example.com".
+    /// Returns the input unchanged when it has fewer labels than that, or when it
+    /// *is* itself a known public suffix (e.g. "github.io", "co.uk", "s3.amazonaws.com").
+    public static func registrableDomainName(for hostname: String) -> String {
+        let clean = normalizeDomain(hostname)
+        let parts = clean.split(separator: ".")
+        guard parts.count >= 2 else { return clean }
+        let count = registrableLabelCount(parts)
+        guard parts.count > count else { return clean }
+        return parts.suffix(count).joined(separator: ".")
+    }
+
     /// Converts a hostname like "api.sub.anthropic.com" into "*.anthropic.com" for domain_wildcard decisions.
+    /// Suffix-aware, so it never produces "*.co.uk", "*.github.io", or "*.s3.amazonaws.com":
+    /// when the input is at (or above) its registrable domain the wildcard is built from
+    /// that domain, and a bare public suffix is returned unwildcarded.
     public static func wildcardDomain(for hostname: String) -> String {
         let clean = normalizeDomain(hostname)
         let parts = clean.split(separator: ".")
         guard parts.count >= 2 else { return clean }
-        let tail = parts.suffix(2).joined(separator: ".")
-        return "*.\(tail)"
+        let count = registrableLabelCount(parts)
+        guard parts.count >= count else { return clean }
+        let registrable = parts.suffix(count).joined(separator: ".")
+        return "*.\(registrable)"
     }
 
     // MARK: - Private Matchers
@@ -239,23 +317,62 @@ public enum RuleEngine {
         return score
     }
 
+    private static let pineAppPathPrefix = "/Applications/Pine.app/"
+
+    /// Anti-deadlock identity for Pine's control plane.
+    ///
+    /// Deliberately NOT based on command-line substrings or parent-path substrings:
+    /// argv is attacker-controlled (`exec -a '…/.pine/pine.js' /tmp/evil` must not
+    /// earn a blanket allow) and any user-level process can place a binary under
+    /// `~/.pine/`. Only two kernel-derived identities qualify:
+    ///   1. the connecting binary itself lives inside /Applications/Pine.app/, or
+    ///   2. its *responsible* process (sourceProcessAuditToken, resolved by the
+    ///      kernel to the app that launched it) is Pine.app — this covers helper
+    ///      interpreters Pine spawns without trusting their argv.
     public static func isPineControlPlaneProcess(_ process: ProcessIdentity) -> Bool {
-        if process.path.hasPrefix("/Applications/Pine.app/")
-            || process.path.contains("/.pine/")
-            || process.path.contains("/pine/desktop/") {
+        if process.path.hasPrefix(pineAppPathPrefix) {
             return true
         }
-        if let cmd = process.commandLine {
-            if cmd.contains("/pine/bin/pine.js")
-                || cmd.contains("/.pine/")
-                || cmd.contains("/pine/desktop")
-                || cmd.contains("/pine/mcp/") {
+        if let responsible = process.responsiblePath, responsible.hasPrefix(pineAppPathPrefix) {
+            return true
+        }
+        return false
+    }
+
+    /// True for shells, script interpreters, and raw transfer CLIs. Shared by the
+    /// Smart Guard classifier and the platform-binary fast path so the two cannot drift.
+    private static func isScriptOrShell(_ process: ProcessIdentity) -> Bool {
+        let nameLower = process.name.lowercased()
+        return scriptOrShellBinaries.contains(nameLower) || nameLower.hasPrefix("python3.")
+    }
+
+    /// True for binaries executed from user-writable staging/drop locations.
+    /// Shared by the Smart Guard classifier and the platform-binary fast path.
+    private static func isSuspiciousExecutionPath(_ path: String) -> Bool {
+        let pathLower = path.lowercased()
+        return pathLower.hasPrefix("/tmp/")
+            || pathLower.hasPrefix("/private/tmp/")
+            || pathLower.hasPrefix("/var/tmp/")
+            || pathLower.contains("/downloads/")
+            || pathLower.contains("/desktop/")
+            || pathLower.contains("/.cache/")
+            || pathLower.contains("/.local/")
+    }
+
+    /// Returns true when any active, non-expired deny rule matching `process`
+    /// constrains a domain. Used by the filter to avoid short-circuiting a broad
+    /// allow before TLS SNI / HTTP Host peeking can reveal a denied domain.
+    public static func hasApplicableDomainDenyRule(
+        process: ProcessIdentity,
+        rules: [FirewallRule],
+        now: Date = Date()
+    ) -> Bool {
+        for rule in rules {
+            guard rule.enabled, !rule.isExpired(at: now), rule.action == .deny else { continue }
+            guard let domain = rule.host.domain, !domain.isEmpty else { continue }
+            if matchesProcess(rule.process, identity: process) {
                 return true
             }
-        }
-        if let parent = process.parentPath,
-           parent.hasPrefix("/Applications/Pine.app/") || parent.contains("/.pine/") {
-            return true
         }
         return false
     }
@@ -273,6 +390,21 @@ public enum RuleEngine {
         53, 80, 123, 443, 465, 587, 853, 993, 995, 5223, 5228, 8080, 8443
     ]
 
+    /// Whether the filter must peek at the first outbound chunk (TLS SNI / HTTP Host)
+    /// before evaluating rules for a new TCP flow.
+    ///
+    /// A hostname from the shared DNS cache is *attribution*, not proof: many names
+    /// share one CDN IP and the cache keeps only the last resolver, so evaluating
+    /// allow/deny rules against the cached name would let co-hosted domains ride
+    /// each other's rules. Cached attributions therefore still peek (SNI wins in
+    /// handleOutboundData; the cache remains only a fallback). A hostname supplied
+    /// by the flow itself (remoteHostname) names the endpoint the app asked the
+    /// system to connect to and needs no peek. UDP has no ClientHello to peek.
+    public static func needsHostnamePeek(knownHostname: String?, hostnameSource: String?, isTCP: Bool) -> Bool {
+        guard isTCP else { return false }
+        return knownHostname == nil || hostnameSource == "dns_cache"
+    }
+
     /// Returns a non-nil risk reason when a flow should pause & ask Pine in `smart_guard` mode.
     /// Returns nil for routine signed apps / VPN extensions / LAN traffic (Tier 2 silent-allow + async audit).
     public static func smartGuardSuspicionReason(
@@ -286,23 +418,15 @@ public enum RuleEngine {
             return nil
         }
 
-        let nameLower = process.name.lowercased()
         let pathLower = process.path.lowercased()
 
         // 1. Suspicious execution directory (/tmp, Downloads, Desktop, hidden dot-folders)
-        if pathLower.hasPrefix("/tmp/")
-            || pathLower.hasPrefix("/private/tmp/")
-            || pathLower.hasPrefix("/var/tmp/")
-            || pathLower.contains("/downloads/")
-            || pathLower.contains("/desktop/")
-            || pathLower.contains("/.cache/")
-            || pathLower.contains("/.local/") {
+        if isSuspiciousExecutionPath(process.path) {
             return "suspicious_path"
         }
 
         // 2. Shell, script interpreter, or raw transfer CLI (unless matched by an explicit rule)
-        if scriptOrShellBinaries.contains(nameLower)
-            || nameLower.hasPrefix("python3.") {
+        if isScriptOrShell(process) {
             return "script_or_shell"
         }
 
@@ -328,6 +452,8 @@ public enum RuleEngine {
             || process.path.hasPrefix("/System/")
             || process.path.hasPrefix("/Library/")
             || process.path.hasPrefix("/usr/")
+            || process.path.hasPrefix("/bin/")
+            || process.path.hasPrefix("/sbin/")
             || process.path.hasPrefix("/opt/homebrew/")
         if !inTrustedLocation {
             return "untrusted_install_location"
@@ -359,11 +485,9 @@ public enum RuleEngine {
     }
 
     /// Returns a coarse registrable base domain (e.g. "edge.api.slack.com" -> "slack.com") for deduplicating async audit notices.
+    /// Suffix-aware: "edge.api.example.co.uk" -> "example.co.uk", never "co.uk".
     public static func registrableDomain(for hostname: String) -> String {
-        let clean = normalizeDomain(hostname)
-        let parts = clean.split(separator: ".")
-        guard parts.count >= 2 else { return clean }
-        return parts.suffix(2).joined(separator: ".")
+        registrableDomainName(for: hostname)
     }
 
     public static func isLoopbackIP(_ ip: String) -> Bool {

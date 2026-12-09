@@ -132,7 +132,9 @@ public struct ProcessMatcher: Codable, Equatable, Hashable, Sendable {
     }
 
     public var isAnyProcess: Bool {
-        signingID == nil && teamID == nil && path == nil && pathPrefix == nil && platformBinaryOnly == nil
+        // `platformBinaryOnly: false` is not a constraint: matchesProcess only
+        // enforces the matcher when it is true, so false == unset == any process.
+        signingID == nil && teamID == nil && path == nil && pathPrefix == nil && platformBinaryOnly != true
     }
 }
 

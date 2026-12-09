@@ -10,6 +10,7 @@ Token resolution order:
   2. ~/.config/snatch/token
 """
 
+import json
 import os
 import sys
 import urllib.error
@@ -30,6 +31,27 @@ def load_token() -> str:
         return ""
 
 
+def post_once(line: str, token: str):
+    """One forwarding attempt. Returns (status, body); status 0 = transport error."""
+    req = urllib.request.Request(
+        MCP_URL,
+        data=line.encode("utf-8"),
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "Authorization": f"Bearer {token}",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return resp.status, resp.read().decode("utf-8").strip()
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read().decode("utf-8", errors="replace").strip()
+    except Exception as exc:  # transport error: main() logs it once (no double-write here)
+        return 0, str(exc)
+
+
 def main() -> int:
     token = load_token()
     if not token:
@@ -40,30 +62,55 @@ def main() -> int:
         line = raw_line.strip()
         if not line:
             continue
-        req = urllib.request.Request(
-            MCP_URL,
-            data=line.encode("utf-8"),
-            method="POST",
-            headers={
-                "Content-Type": "application/json",
-                "Accept": "application/json",
-                "Authorization": f"Bearer {token}",
-            },
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                body = resp.read().decode("utf-8").strip()
-                if body:
-                    sys.stdout.write(body + "\n")
-                    sys.stdout.flush()
-        except urllib.error.HTTPError as exc:
-            err_body = exc.read().decode("utf-8", errors="replace").strip()
-            sys.stderr.write(f"snatch-mcp-stdio HTTP {exc.code}: {err_body}\n")
+        status, body = post_once(line, token)
+        if status == 401:
+            # The server may have regenerated its token (e.g. a rejected weak
+            # token file replaced at launch). Reload once and retry if changed;
+            # env-supplied tokens reload to themselves, so this is a no-op for
+            # Pine-secrets setups and the 401 then surfaces as before.
+            refreshed = load_token()
+            if refreshed and refreshed != token:
+                token = refreshed
+                status, body = post_once(line, token)
+        if status == 200:
+            if body:
+                sys.stdout.write(body + "\n")
+                sys.stdout.flush()
+        elif status == 202:
+            pass  # notification accepted, no response body (unchanged)
+        else:
+            # Terminal failure (HTTP error after the 401 retry, or transport
+            # error): surface it on stderr AND as a JSON-RPC error frame when
+            # the request carried an id, so the client fails fast instead of
+            # hanging until its own timeout. Notifications (no id) stay silent
+            # on stdout, per JSON-RPC.
+            if status == 0:
+                sys.stderr.write(f"snatch-mcp-stdio error: {body}\n")
+            else:
+                sys.stderr.write(f"snatch-mcp-stdio HTTP {status}: {body}\n")
             sys.stderr.flush()
-        except Exception as exc:
-            sys.stderr.write(f"snatch-mcp-stdio error: {exc}\n")
-            sys.stderr.flush()
+            frame = error_frame(line, status, body)
+            if frame is not None:
+                sys.stdout.write(frame + "\n")
+                sys.stdout.flush()
     return 0
+
+
+def error_frame(line: str, status: int, body: str):
+    """JSON-RPC -32603 error response echoing the request id, or None for
+    notifications/unparseable input."""
+    try:
+        req = json.loads(line)
+    except Exception:
+        return None
+    if not isinstance(req, dict) or req.get("id") is None:
+        return None
+    message = f"snatch HTTP {status}: {body}" if status else f"snatch bridge transport error: {body}"
+    return json.dumps({
+        "jsonrpc": "2.0",
+        "id": req["id"],
+        "error": {"code": -32603, "message": message[:200]},
+    })
 
 
 if __name__ == "__main__":

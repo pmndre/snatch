@@ -179,10 +179,36 @@ final class SnatchCoreTests: XCTestCase {
             XCTAssertEqual(error as? GuardrailError, .wildcardAllowAllForbidden)
         }
 
+        // 1b. `platformBinaryOnly: false` is not a constraint (matchesProcess ignores it),
+        // so it must not smuggle a global allow-all past the guardrail.
+        let sneakyAllow = FirewallRule(
+            action: .allow,
+            process: ProcessMatcher(platformBinaryOnly: false),
+            host: HostMatcher()
+        )
+        XCTAssertTrue(sneakyAllow.process.isAnyProcess)
+        XCTAssertThrowsError(try store.addRule(sneakyAllow, viaMCP: true)) { error in
+            XCTAssertEqual(error as? GuardrailError, .wildcardAllowAllForbidden)
+        }
+        // ...while an explicit platform-binary-only scope is a real constraint.
+        XCTAssertNoThrow(try RuleEngine.validateMCPRule(FirewallRule(
+            action: .allow,
+            process: ProcessMatcher(platformBinaryOnly: true),
+            host: HostMatcher()
+        )))
+
         // 2. MCP cannot switch to allow_all bypass
         XCTAssertThrowsError(try store.setMode(.allowAll, viaMCP: true)) { error in
             XCTAssertEqual(error as? GuardrailError, .mcpModeForbidden(.allowAll))
         }
+
+        // 2b. silent_allow is bypass-equivalent and likewise UI-only via MCP;
+        // silent_deny (incident lockdown) stays agent-switchable.
+        XCTAssertThrowsError(try store.setMode(.silentAllow, viaMCP: true)) { error in
+            XCTAssertEqual(error as? GuardrailError, .mcpModeForbidden(.silentAllow))
+        }
+        XCTAssertNoThrow(try store.setMode(.silentDeny, viaMCP: true))
+        XCTAssertNoThrow(try store.setMode(.smartGuard, viaMCP: true))
 
         // 3. MCP cannot delete an immutable anti-deadlock rule
         let immutableID = RuleStore.defaultImmutableRules().first!.id
@@ -292,11 +318,32 @@ final class SnatchCoreTests: XCTestCase {
     }
 
     func testPineControlPlaneAntiDeadlock() {
-        let pineNode = ProcessIdentity(
+        // Kernel-derived identity only: a binary inside Pine.app, or a helper whose
+        // responsible process (sourceProcessAuditToken) is Pine.app.
+        let pineHelper = ProcessIdentity(
             pid: 999,
             path: "/opt/homebrew/Cellar/node/26.7.0/bin/node",
             name: "node",
+            responsiblePath: "/Applications/Pine.app/Contents/MacOS/Pine",
             commandLine: "/opt/homebrew/bin/node /Users/alice/dev/pine/bin/pine.js service"
+        )
+        let pineAppBinary = ProcessIdentity(
+            pid: 998,
+            path: "/Applications/Pine.app/Contents/MacOS/Pine",
+            name: "Pine"
+        )
+        // argv is attacker-controlled: a pine.js-looking command line earns nothing.
+        let argvSpoof = ProcessIdentity(
+            pid: 997,
+            path: "/tmp/evil",
+            name: "evil",
+            commandLine: "/tmp/evil /.pine/pine.js"
+        )
+        // ~/.pine/ is user-writable: living there earns nothing either.
+        let dotPineBinary = ProcessIdentity(
+            pid: 996,
+            path: "/Users/alice/.pine/agent",
+            name: "agent"
         )
         let randomNode = ProcessIdentity(
             pid: 1000,
@@ -306,28 +353,24 @@ final class SnatchCoreTests: XCTestCase {
         )
         let cfg = SnatchConfig(mode: .askPine, allowApplePlatformBinaries: false)
 
-        let pineEval = RuleEngine.evaluate(
-            process: pineNode,
-            remoteIP: "142.250.185.10",
-            remoteHostname: "api.anthropic.com",
-            remotePort: 443,
-            networkProtocol: "tcp",
-            rules: [],
-            config: cfg
-        )
-        XCTAssertEqual(pineEval?.action, .allow)
-        XCTAssertEqual(pineEval?.reason, "pine_control_plane")
+        func evaluate(_ proc: ProcessIdentity) -> RuleEvaluationResult? {
+            RuleEngine.evaluate(
+                process: proc,
+                remoteIP: "142.250.185.10",
+                remoteHostname: "api.anthropic.com",
+                remotePort: 443,
+                networkProtocol: "tcp",
+                rules: [],
+                config: cfg
+            )
+        }
 
-        let randomEval = RuleEngine.evaluate(
-            process: randomNode,
-            remoteIP: "142.250.185.10",
-            remoteHostname: "evil.example.com",
-            remotePort: 443,
-            networkProtocol: "tcp",
-            rules: [],
-            config: cfg
-        )
-        XCTAssertNil(randomEval)
+        XCTAssertEqual(evaluate(pineHelper)?.reason, "pine_control_plane")
+        XCTAssertEqual(evaluate(pineAppBinary)?.reason, "pine_control_plane")
+        XCTAssertNil(evaluate(argvSpoof))
+        XCTAssertNil(evaluate(dotPineBinary))
+        XCTAssertFalse(RuleEngine.isPineControlPlaneProcess(argvSpoof))
+        XCTAssertFalse(RuleEngine.isPineControlPlaneProcess(randomNode))
     }
 
     func testSubscribedBlocklistIndexAndAllowlistPrecedence() {
@@ -386,5 +429,454 @@ final class SnatchCoreTests: XCTestCase {
             ),
             "blocklist"
         )
+    }
+
+    // MARK: - Regression: platform-binary fast path must not swallow Smart Guard
+
+    func testPlatformBinaryFastPathDoesNotAllowSystemScripts() {
+        // Real signatures on macOS: /usr/bin/curl, /bin/bash, /usr/bin/osascript,
+        // /usr/bin/python3 all report isPlatformBinary=true, teamID=nil.
+        // evaluate() must return nil (caller applies Smart Guard pause/deny),
+        // never an apple_platform_binary allow.
+        let cfg = SnatchConfig(mode: .smartGuard) // allowApplePlatformBinaries defaults to true
+        for (path, name, signingID) in [
+            ("/usr/bin/curl", "curl", "com.apple.curl"),
+            ("/bin/bash", "bash", "com.apple.bash"),
+            ("/usr/bin/python3", "python3", "com.apple.dt.xcode_select.tool-shim-public"),
+            ("/usr/bin/osascript", "osascript", "com.apple.osascript"),
+        ] {
+            let proc = ProcessIdentity(
+                pid: 42, path: path, name: name,
+                signingID: signingID, teamID: nil, isPlatformBinary: true
+            )
+            let eval = RuleEngine.evaluate(
+                process: proc,
+                remoteIP: "203.0.113.9",
+                remoteHostname: "evil.example.com",
+                remotePort: 443,
+                networkProtocol: "tcp",
+                rules: [],
+                config: cfg
+            )
+            XCTAssertNil(eval, "\(name) must not take the apple_platform_binary fast path")
+            XCTAssertEqual(
+                RuleEngine.smartGuardSuspicionReason(
+                    process: proc, remoteIP: "203.0.113.9",
+                    remoteHostname: "evil.example.com", remotePort: 443
+                ),
+                "script_or_shell"
+            )
+        }
+
+        // A routine platform binary still fast-paths — including UDP / non-standard-port
+        // system daemons (APNs, FaceTime, iCloud, /sbin tools) so they never flood Pine.
+        let benign = ProcessIdentity(
+            pid: 43, path: "/System/Library/PrivateFrameworks/ApplePushService.framework/apsd", name: "apsd",
+            signingID: "com.apple.apsd", teamID: nil, isPlatformBinary: true
+        )
+        let benignEval = RuleEngine.evaluate(
+            process: benign,
+            remoteIP: "17.57.144.1",
+            remoteHostname: nil,
+            remotePort: 16384,
+            networkProtocol: "udp",
+            rules: [],
+            config: cfg
+        )
+        XCTAssertEqual(benignEval?.action, .allow)
+        XCTAssertEqual(benignEval?.reason, "apple_platform_binary")
+
+        // A platform binary copied into /tmp must not take the fast path.
+        let staged = ProcessIdentity(
+            pid: 44, path: "/tmp/staged-apple-bin", name: "staged-apple-bin",
+            signingID: "com.apple.true", teamID: nil, isPlatformBinary: true
+        )
+        let stagedEval = RuleEngine.evaluate(
+            process: staged,
+            remoteIP: "203.0.113.9",
+            remoteHostname: "evil.example.com",
+            remotePort: 443,
+            networkProtocol: "tcp",
+            rules: [],
+            config: cfg
+        )
+        XCTAssertNil(stagedEval, "Platform binary executed from /tmp must not take the fast path")
+    }
+
+    // MARK: - Regression: public-suffix-aware wildcard domains
+
+    func testWildcardDomainNeverEmitsPublicSuffix() {
+        XCTAssertEqual(RuleEngine.wildcardDomain(for: "api.anthropic.com"), "*.anthropic.com")
+        XCTAssertEqual(RuleEngine.wildcardDomain(for: "a.b.c.d.example.com"), "*.example.com")
+        XCTAssertEqual(RuleEngine.wildcardDomain(for: "example.com"), "*.example.com")
+        // Was: "*.co.uk" / "*.github.io" — a permanent rule for an entire public suffix.
+        XCTAssertEqual(RuleEngine.wildcardDomain(for: "api.example.co.uk"), "*.example.co.uk")
+        XCTAssertEqual(RuleEngine.wildcardDomain(for: "example.co.uk"), "*.example.co.uk")
+        XCTAssertEqual(RuleEngine.wildcardDomain(for: "foo.github.io"), "*.foo.github.io")
+        XCTAssertEqual(RuleEngine.wildcardDomain(for: "github.io"), "github.io")
+        XCTAssertEqual(RuleEngine.wildcardDomain(for: "co.uk"), "co.uk")
+        // Three-label public suffix (s3.amazonaws.com) must never wildcard the suffix itself.
+        XCTAssertEqual(RuleEngine.wildcardDomain(for: "s3.amazonaws.com"), "s3.amazonaws.com")
+        XCTAssertEqual(RuleEngine.wildcardDomain(for: "mybucket.s3.amazonaws.com"), "*.mybucket.s3.amazonaws.com")
+        XCTAssertEqual(RuleEngine.wildcardDomain(for: "sub.mybucket.s3.amazonaws.com"), "*.mybucket.s3.amazonaws.com")
+
+        XCTAssertEqual(RuleEngine.registrableDomain(for: "edge.api.slack.com"), "slack.com")
+        XCTAssertEqual(RuleEngine.registrableDomain(for: "edge.api.example.co.uk"), "example.co.uk")
+        XCTAssertEqual(RuleEngine.registrableDomain(for: "foo.github.io"), "foo.github.io")
+        XCTAssertEqual(RuleEngine.registrableDomain(for: "sub.mybucket.s3.amazonaws.com"), "mybucket.s3.amazonaws.com")
+        XCTAssertEqual(RuleEngine.registrableDomain(for: "s3.amazonaws.com"), "s3.amazonaws.com")
+    }
+
+    // MARK: - Hardening regressions
+
+    func testWeakTokenFileIsRejectedAndRegenerated() throws {
+        // Acceptance predicate: exactly 64 hex chars, never all-zero.
+        XCTAssertTrue(RuleStore.isAcceptableToken(String(repeating: "a1", count: 32)))
+        XCTAssertFalse(RuleStore.isAcceptableToken(String(repeating: "a", count: 32)))
+        XCTAssertFalse(RuleStore.isAcceptableToken(String(repeating: "0", count: 64)))
+        XCTAssertFalse(RuleStore.isAcceptableToken(String(repeating: "z", count: 64)))
+        XCTAssertFalse(RuleStore.isAcceptableToken(""))
+
+        // A weak planted token file must not become the bearer token.
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("snatch-token-test-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        let planted = String(repeating: "a", count: 32)
+        try planted.write(to: tmpDir.appendingPathComponent("token"), atomically: true, encoding: .utf8)
+        let store = RuleStore(directory: tmpDir)
+        XCTAssertNotEqual(store.bearerToken, planted)
+        XCTAssertTrue(RuleStore.isAcceptableToken(store.bearerToken))
+
+        // A well-formed token is preserved across restarts (positive control).
+        let valid = String(repeating: "b2", count: 32)
+        let tmpDir2 = FileManager.default.temporaryDirectory.appendingPathComponent("snatch-token-test2-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmpDir2) }
+        try FileManager.default.createDirectory(at: tmpDir2, withIntermediateDirectories: true)
+        try valid.write(to: tmpDir2.appendingPathComponent("token"), atomically: true, encoding: .utf8)
+        XCTAssertEqual(RuleStore(directory: tmpDir2).bearerToken, valid)
+    }
+
+    func testInspectBinaryRejectsNonRegularFiles() {
+        // /dev/zero and /dev/null must be refused up front, not hashed forever.
+        for path in ["/dev/zero", "/dev/null"] {
+            let result = ProcessInspector.inspectBinaryOnDisk(path: path)
+            XCTAssertTrue(result.exists, "\(path) exists")
+            XCTAssertNil(result.sha256, "\(path) must not be hashed")
+            XCTAssertNotNil(result.error, "\(path) must produce an error")
+        }
+        let missing = ProcessInspector.inspectBinaryOnDisk(path: "/nonexistent/snatch-nope")
+        XCTAssertFalse(missing.exists)
+    }
+
+    func testPendingFlowIDHasFullUUIDEntropy() {
+        var seen = Set<String>()
+        for _ in 0..<1000 {
+            let id = SharedConstants.makePendingFlowID()
+            XCTAssertEqual(id.count, 41) // "flow-" + full 36-char UUID
+            XCTAssertTrue(id.hasPrefix("flow-"))
+            XCTAssertNotNil(UUID(uuidString: String(id.dropFirst(5))))
+            seen.insert(id)
+        }
+        XCTAssertEqual(seen.count, 1000)
+    }
+
+    // MARK: - Enhance regressions
+
+    func testNeedsHostnamePeekForCacheAttribution() {
+        // Unknown hostname (TCP): peek.
+        XCTAssertTrue(RuleEngine.needsHostnamePeek(knownHostname: nil, hostnameSource: nil, isTCP: true))
+        // DNS-cache attribution is not proof (shared CDN IPs): still peek so
+        // TLS SNI, not the cache, decides domain rules.
+        XCTAssertTrue(RuleEngine.needsHostnamePeek(knownHostname: "cdn.example.com", hostnameSource: "dns_cache", isTCP: true))
+        // Flow-supplied hostname names the requested endpoint: no peek needed.
+        XCTAssertFalse(RuleEngine.needsHostnamePeek(knownHostname: "api.example.com", hostnameSource: "flow", isTCP: true))
+        // UDP has no ClientHello to peek.
+        XCTAssertFalse(RuleEngine.needsHostnamePeek(knownHostname: nil, hostnameSource: nil, isTCP: false))
+        XCTAssertFalse(RuleEngine.needsHostnamePeek(knownHostname: "cdn.example.com", hostnameSource: "dns_cache", isTCP: false))
+    }
+
+    func testCappedDataCollectorEnforcesLimit() {
+        let collector = CappedDataCollector(limit: 10)
+        XCTAssertTrue(collector.append(Data(repeating: 0x61, count: 6)))
+        XCTAssertEqual(collector.data.count, 6)
+        // Crossing the cap: refused, buffered data dropped, collector latched.
+        XCTAssertFalse(collector.append(Data(repeating: 0x62, count: 5)))
+        XCTAssertTrue(collector.exceededLimit)
+        XCTAssertTrue(collector.data.isEmpty)
+        XCTAssertFalse(collector.append(Data(repeating: 0x63, count: 1)))
+
+        // Exactly at the cap is accepted.
+        let exact = CappedDataCollector(limit: 4)
+        XCTAssertTrue(exact.append(Data(repeating: 0x61, count: 4)))
+        XCTAssertFalse(exact.exceededLimit)
+        XCTAssertEqual(exact.data.count, 4)
+    }
+
+    // MARK: - Deeper-audit regressions
+
+    func testCorruptRulesFileIsQuarantinedNotOverwritten() throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("snatch-quarantine-test-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        let corrupt = "{ corrupt !! not json"
+        try corrupt.write(to: tmpDir.appendingPathComponent("rules.json"), atomically: false, encoding: .utf8)
+
+        let store = RuleStore(directory: tmpDir)
+        // Defaults adopted in memory…
+        XCTAssertEqual(store.allRules().filter { !$0.immutable }.count, 0)
+        // …but the corrupt bytes survive verbatim in a quarantine sibling…
+        let files = try FileManager.default.contentsOfDirectory(atPath: tmpDir.path)
+        let quarantined = try XCTUnwrap(files.first { $0.contains(".corrupt-") })
+        let preserved = try String(contentsOf: tmpDir.appendingPathComponent(quarantined), encoding: .utf8)
+        XCTAssertEqual(preserved, corrupt)
+        // …and rules.json itself is now valid, freshly-written state.
+        let fresh = try String(contentsOf: tmpDir.appendingPathComponent("rules.json"), encoding: .utf8)
+        XCTAssertNotEqual(fresh, corrupt)
+    }
+
+    func testReconnectBackoffDelays() {
+        XCTAssertEqual(ExtensionClient.reconnectDelaySeconds(attempt: 0), 3)
+        XCTAssertEqual(ExtensionClient.reconnectDelaySeconds(attempt: 1), 6)
+        XCTAssertEqual(ExtensionClient.reconnectDelaySeconds(attempt: 2), 12)
+        XCTAssertEqual(ExtensionClient.reconnectDelaySeconds(attempt: 3), 24)
+        XCTAssertEqual(ExtensionClient.reconnectDelaySeconds(attempt: 4), 48)
+        XCTAssertEqual(ExtensionClient.reconnectDelaySeconds(attempt: 5), 60)
+        XCTAssertEqual(ExtensionClient.reconnectDelaySeconds(attempt: 20), 60)
+        XCTAssertEqual(ExtensionClient.reconnectDelaySeconds(attempt: -1), 3)
+    }
+
+    func testSendDecisionCompletesPromptlyWithoutConnection() {
+        // No XPC connection was ever opened: completion must fire (false)
+        // promptly instead of being silently dropped.
+        let client = ExtensionClient()
+        let done = expectation(description: "sendDecision completes without connection")
+        client.sendDecision(FlowDecision(pendingID: "flow-none", action: .allow)) { ok in
+            XCTAssertFalse(ok)
+            done.fulfill()
+        }
+        wait(for: [done], timeout: 2.0)
+    }
+
+    func testRunProcessDrainsLargeOutput() {
+        // >64 KB of child output deadlocks a wait-then-read parent (full pipe).
+        let (code, output) = WireGuardManager.runProcess(
+            executable: "/usr/bin/python3",
+            arguments: ["-c", "print('x' * 200000)"],
+            environment: nil
+        )
+        XCTAssertEqual(code, 0)
+        XCTAssertEqual(output.count, 200001) // payload + trailing newline
+    }
+
+    func testRunProcessReturnsDespiteGrandchildHoldingPipe() {
+        // Child exits promptly but spawns a grandchild that inherits stdout and
+        // sleeps holding the pipe open: EOF never arrives. The drain wait must
+        // time out (grace period) and return what was captured, not wedge.
+        let code = "import subprocess,sys; subprocess.Popen([sys.executable,'-c','import time; time.sleep(30)']); print('ready', flush=True)"
+        let t0 = Date()
+        let (status, output) = WireGuardManager.runProcess(
+            executable: "/usr/bin/python3",
+            arguments: ["-c", code],
+            environment: nil
+        )
+        XCTAssertEqual(status, 0)
+        XCTAssertTrue(output.contains("ready"))
+        XCTAssertLessThan(Date().timeIntervalSince(t0), 20)
+    }
+
+    // MARK: - Deeper residuals (F7/F10)
+
+    func testDNSMessageFramerDrainsPipelinedMessages() {
+        func frame(_ payload: [UInt8]) -> Data {
+            var d = Data([UInt8((payload.count >> 8) & 0xFF), UInt8(payload.count & 0xFF)])
+            d.append(Data(payload))
+            return d
+        }
+        var wire = frame([1, 2, 3])
+        wire.append(frame([4, 5]))
+
+        let first = DNSMessageFramer.nextMessage(in: wire)
+        XCTAssertEqual(first?.message, Data([1, 2, 3]))
+        let second = first.flatMap { DNSMessageFramer.nextMessage(in: $0.remaining) }
+        XCTAssertEqual(second?.message, Data([4, 5]))
+        XCTAssertTrue(second?.remaining.isEmpty == true)
+
+        XCTAssertNil(DNSMessageFramer.nextMessage(in: Data()))
+        XCTAssertNil(DNSMessageFramer.nextMessage(in: Data([0])))
+        XCTAssertNil(DNSMessageFramer.nextMessage(in: Data([0, 5, 1, 2]))) // partial payload
+        XCTAssertNotNil(DNSMessageFramer.nextMessage(in: Data([0, 0]))) // zero-length message is complete
+    }
+
+    func testUpstreamQueryLimiterBoundsConcurrency() {
+        let limiter = UpstreamQueryLimiter(limit: 3)
+        XCTAssertTrue(limiter.acquire())
+        XCTAssertTrue(limiter.acquire())
+        XCTAssertTrue(limiter.acquire())
+        XCTAssertFalse(limiter.acquire()) // at limit
+
+        limiter.release()
+        XCTAssertTrue(limiter.acquire()) // slot freed
+
+        limiter.release(); limiter.release(); limiter.release(); limiter.release() // over-release
+        XCTAssertTrue(limiter.acquire())
+        XCTAssertTrue(limiter.acquire())
+        XCTAssertTrue(limiter.acquire())
+        XCTAssertFalse(limiter.acquire()) // clamped: capacity never exceeds limit
+    }
+
+    // MARK: - Harden round 4 regressions
+
+    func testPeekAccumulationReassemblesSplitClientHello() {
+        // Build the same synthetic ClientHello as testTLSSNIExtraction.
+        let host = "api.anthropic.com"
+        let hostBytes = Array(host.utf8)
+        var sniExt = [UInt8]()
+        let listLen = 1 + 2 + hostBytes.count
+        let extLen = 2 + listLen
+        sniExt += [0x00, 0x00]
+        sniExt += [UInt8(extLen >> 8), UInt8(extLen & 0xFF)]
+        sniExt += [UInt8(listLen >> 8), UInt8(listLen & 0xFF)]
+        sniExt += [0x00]
+        sniExt += [UInt8(hostBytes.count >> 8), UInt8(hostBytes.count & 0xFF)]
+        sniExt += hostBytes
+        var body = [UInt8]()
+        body += [0x03, 0x03]
+        body += [UInt8](repeating: 0xAA, count: 32)
+        body += [0x00]
+        body += [0x00, 0x02, 0x13, 0x01]
+        body += [0x01, 0x00]
+        body += [UInt8(sniExt.count >> 8), UInt8(sniExt.count & 0xFF)]
+        body += sniExt
+        var record = [UInt8]()
+        record += [0x16, 0x03, 0x01]
+        let hsLen = 4 + body.count
+        record += [UInt8((hsLen >> 8) & 0xFF), UInt8(hsLen & 0xFF)]
+        record += [0x01, UInt8((body.count >> 16) & 0xFF), UInt8((body.count >> 8) & 0xFF), UInt8(body.count & 0xFF)]
+        record += body
+        let full = Data(record)
+
+        // The evasion condition: chunk 1 alone parses to nothing.
+        XCTAssertNil(TLSSNIParser.extractSNI(from: Data(full.prefix(10))))
+
+        // Accumulating the second chunk at its offset recovers the SNI.
+        var acc = PeekAccumulation.splicedBuffer(existing: Data(), chunk: Data(full.prefix(10)), readOffset: 0)
+        acc = PeekAccumulation.splicedBuffer(existing: acc, chunk: Data(full.dropFirst(10)), readOffset: 10)
+        XCTAssertEqual(TLSSNIParser.extractSNI(from: acc), host)
+
+        // Re-delivered overlap (offset < buffered) must not duplicate bytes.
+        let redelivered = PeekAccumulation.splicedBuffer(existing: Data(full.prefix(20)), chunk: full, readOffset: 0)
+        XCTAssertEqual(redelivered, full)
+
+        // Continue-peeking caps & protocol gating:
+        // - Partial TLS ClientHello continues peeking while growing and under caps.
+        let partialTLS = Data(full.prefix(10))
+        XCTAssertTrue(PeekAccumulation.shouldContinuePeeking(buffer: partialTLS, growth: 10, chunkCount: 1))
+        // - Zero growth stops immediately (prevents spin-loop on re-delivered buffers).
+        XCTAssertFalse(PeekAccumulation.shouldContinuePeeking(buffer: partialTLS, growth: 0, chunkCount: 1))
+        // - Caps on chunk count and total bytes stop peeking.
+        XCTAssertFalse(PeekAccumulation.shouldContinuePeeking(buffer: partialTLS, growth: 10, chunkCount: PeekAccumulation.maxPeekChunks))
+        let oversizedTLS = Data([0x16, 0x03, 0x01, 0x20, 0x00, 0x01]) + Data(repeating: 0, count: PeekAccumulation.maxPeekBytes)
+        XCTAssertFalse(PeekAccumulation.shouldContinuePeeking(buffer: oversizedTLS, growth: 10, chunkCount: 1))
+
+        // - Partial HTTP request head continues peeking until headers finish.
+        let partialHTTP = Data("GET /index.html HTTP/1.1\r\n".utf8)
+        XCTAssertTrue(PeekAccumulation.shouldContinuePeeking(buffer: partialHTTP, growth: partialHTTP.count, chunkCount: 1))
+        let completeHTTPNoHost = Data("GET / HTTP/1.1\r\nUser-Agent: test\r\n\r\n".utf8)
+        XCTAssertFalse(PeekAccumulation.shouldContinuePeeking(buffer: completeHTTPNoHost, growth: completeHTTPNoHost.count, chunkCount: 1))
+
+        // - Non-TLS / non-HTTP protocols (raw TCP exfil, SSH banner) stop on chunk 1
+        //   so zero bytes are held/passed unnecessarily and rules evaluate immediately.
+        let rawExfil = Data("exfil=super-secret-api-key".utf8)
+        XCTAssertFalse(PeekAccumulation.shouldContinuePeeking(buffer: rawExfil, growth: rawExfil.count, chunkCount: 1))
+        let sshBanner = Data("SSH-2.0-OpenSSH_9.9\r\n".utf8)
+        XCTAssertFalse(PeekAccumulation.shouldContinuePeeking(buffer: sshBanner, growth: sshBanner.count, chunkCount: 1))
+    }
+
+    func testHasApplicableDomainDenyRule() {
+        let app = ProcessIdentity(
+            pid: 77, path: "/Applications/Example.app/Contents/MacOS/Example",
+            name: "Example", signingID: "com.example.app", teamID: "TEAM123"
+        )
+        let otherApp = ProcessIdentity(
+            pid: 78, path: "/Applications/Other.app/Contents/MacOS/Other",
+            name: "Other", signingID: "com.other.app", teamID: "TEAM999"
+        )
+        let allowDomain = FirewallRule(
+            action: .allow,
+            process: ProcessMatcher(signingID: "com.example.app"),
+            host: HostMatcher(domain: "good.cdn.com"),
+            persistence: .permanent
+        )
+        let denyDomain = FirewallRule(
+            action: .deny,
+            process: ProcessMatcher(signingID: "com.example.app"),
+            host: HostMatcher(domain: "evil.cdn.com"),
+            persistence: .permanent
+        )
+        let denyAnyHost = FirewallRule(
+            action: .deny,
+            process: ProcessMatcher(signingID: "com.example.app"),
+            host: HostMatcher(ip: "198.51.100.1"),
+            persistence: .permanent
+        )
+
+        XCTAssertFalse(RuleEngine.hasApplicableDomainDenyRule(process: app, rules: [allowDomain, denyAnyHost]))
+        XCTAssertTrue(RuleEngine.hasApplicableDomainDenyRule(process: app, rules: [allowDomain, denyDomain]))
+        XCTAssertFalse(RuleEngine.hasApplicableDomainDenyRule(process: otherApp, rules: [denyDomain]))
+    }
+
+    func testInspectBinaryRejectsOversizedFile() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("snatch-oversize-\(UUID().uuidString).bin")
+        defer { try? FileManager.default.removeItem(at: url) }
+        _ = FileManager.default.createFile(atPath: url.path, contents: nil)
+        let fh = try FileHandle(forWritingTo: url)
+        fh.truncateFile(atOffset: 3 * 1024 * 1024 * 1024) // sparse 3 GiB
+        try fh.close()
+
+        let result = ProcessInspector.inspectBinaryOnDisk(path: url.path)
+        XCTAssertTrue(result.exists)
+        XCTAssertNil(result.sha256)
+        XCTAssertNotNil(result.error)
+
+        // A normal small binary still inspects (positive control).
+        let ok = ProcessInspector.inspectBinaryOnDisk(path: "/usr/bin/true")
+        XCTAssertTrue(ok.exists)
+        XCTAssertNotNil(ok.sha256)
+    }
+
+    func testDecideBatchRejectsOversizedBatch() throws {
+        final class Stub: SnatchControlDelegate {
+            var batchCount = -1
+            func mcpGetStatus() -> [String: Any] { [:] }
+            func mcpListPending() -> [PendingFlow] { [] }
+            func mcpListRules() -> [FirewallRule] { [] }
+            func mcpRecentConnections(limit: Int, processFilter: String?, hostFilter: String?, actionFilter: String?) -> [ConnectionEvent] { [] }
+            func mcpRecentDNS(limit: Int, domainFilter: String?, actionFilter: String?) -> [DNSLogEntry] { [] }
+            func mcpDecideFlow(_ d: FlowDecision) throws -> [String: Any] { [:] }
+            func mcpDecideBatch(_ ds: [FlowDecision]) throws -> [String: Any] { batchCount = ds.count; return ["resolved": ds.count] }
+            func mcpAddRule(_ r: FirewallRule) throws -> FirewallRule { r }
+            func mcpRemoveRule(id: UUID) throws -> Bool { false }
+            func mcpSetDNSBlock(domain: String, blocked: Bool) -> [String] { [] }
+            func mcpSetDNSUpstream(mode: DNSUpstreamMode, dohURL: String?, dotHost: String?, dotServerName: String?, dotPort: UInt16?) -> DNSConfig { DNSConfig() }
+            func mcpSetMode(_ m: FirewallMode) throws -> SnatchConfig { SnatchConfig() }
+            func mcpReloadRules() -> [String: Any] { [:] }
+            func mcpSetVPN(enabled: Bool, profile: String?) throws -> [String: Any] { [:] }
+            func mcpDNSSubscriptions(action: String, id: String?, name: String?, url: String?) throws -> [String: Any] { [:] }
+        }
+        let stub = Stub()
+        let handler = MCPHandler(delegate: stub)
+        func callBatch(_ n: Int) throws -> [String: Any] {
+            let items = (0..<n).map { "{\"id\":\"flow-\($0)\",\"action\":\"allow\"}" }.joined(separator: ",")
+            let req = Data("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"snatch_decide_batch\",\"arguments\":{\"decisions\":[\(items)]}}}".utf8)
+            let resp = try XCTUnwrap(handler.handleJSONRPC(req))
+            return try XCTUnwrap(JSONSerialization.jsonObject(with: resp) as? [String: Any])
+        }
+        let over = try callBatch(SharedConstants.maxDecideBatchItems + 1)
+        let overResult = try XCTUnwrap((over["result"] as? [String: Any])?["isError"] as? Bool)
+        XCTAssertTrue(overResult)
+        XCTAssertEqual(stub.batchCount, -1) // delegate never reached
+
+        _ = try callBatch(SharedConstants.maxDecideBatchItems)
+        XCTAssertEqual(stub.batchCount, SharedConstants.maxDecideBatchItems)
     }
 }
