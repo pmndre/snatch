@@ -377,6 +377,113 @@ final class SnatchCoreTests: XCTestCase {
         XCTAssertFalse(RuleEngine.isPineControlPlaneProcess(randomNode))
     }
 
+    func testAuthenticatedDynamicControlPlaneAntiDeadlock() {
+        let devBundlePrefix = "/Users/dev/dev/pine/desktop/node_modules/.cache/pine-dev/Pine.app/"
+        let active = ControlPlaneIdentity(
+            pids: [4200],
+            appPrefixes: [devBundlePrefix, "/Applications/Terminal.app/"] // non-Pine.app must be ignored
+        )
+
+        let devElectron = ProcessIdentity(
+            pid: 4100,
+            path: "\(devBundlePrefix)Contents/MacOS/Electron",
+            name: "Electron",
+            signingID: "dev.pine.desktop.dev",
+            isAdHocSigned: true
+        )
+        let pineDaemon = ProcessIdentity(
+            pid: 4200,
+            path: "/opt/homebrew/bin/node",
+            name: "node"
+        )
+        let acpChildByParent = ProcessIdentity(
+            pid: 4255,
+            path: "/Users/dev/.pine/acp/antigravity-acp/1.5.2/agy_acp_server.par",
+            name: "agy_acp_server.par",
+            signingID: "agy_acp_server",
+            teamID: "EQHXZ8M8AV",
+            parentPID: 4200
+        )
+        let acpGrandchildByResponsible = ProcessIdentity(
+            pid: 4299,
+            path: "/Users/dev/.pine/acp/claude-acp/helper",
+            name: "helper",
+            parentPID: 4255,
+            responsiblePath: "\(devBundlePrefix)Contents/MacOS/Electron"
+        )
+        let unrelatedTerminal = ProcessIdentity(
+            pid: 9001,
+            path: "/Applications/Terminal.app/Contents/MacOS/Terminal",
+            name: "Terminal"
+        )
+        let unrelatedEvil = ProcessIdentity(
+            pid: 9002,
+            path: "/tmp/evil",
+            name: "evil",
+            parentPID: 1
+        )
+
+        XCTAssertTrue(RuleEngine.isPineControlPlaneProcess(devElectron, activeControlPlane: active))
+        XCTAssertTrue(RuleEngine.isPineControlPlaneProcess(pineDaemon, activeControlPlane: active))
+        XCTAssertTrue(RuleEngine.isPineControlPlaneProcess(acpChildByParent, activeControlPlane: active))
+        XCTAssertTrue(RuleEngine.isPineControlPlaneProcess(acpGrandchildByResponsible, activeControlPlane: active))
+        // Without active authenticated session, dev Pine is not exempted.
+        XCTAssertFalse(RuleEngine.isPineControlPlaneProcess(devElectron, activeControlPlane: nil))
+        XCTAssertFalse(RuleEngine.isPineControlPlaneProcess(acpChildByParent, activeControlPlane: ControlPlaneIdentity()))
+        // Non-Pine .app bundles and unrelated processes are never exempted.
+        XCTAssertFalse(RuleEngine.isPineControlPlaneProcess(unrelatedTerminal, activeControlPlane: active))
+        XCTAssertFalse(RuleEngine.isPineControlPlaneProcess(unrelatedEvil, activeControlPlane: active))
+
+        // Bundle prefix helper only extracts enclosing Pine.app/ bundles.
+        XCTAssertEqual(
+            ProcessInspector.pineAppBundlePrefix(forPath: "\(devBundlePrefix)Contents/MacOS/Electron"),
+            devBundlePrefix
+        )
+        XCTAssertNil(ProcessInspector.pineAppBundlePrefix(forPath: "/Applications/Terminal.app/Contents/MacOS/Terminal"))
+        XCTAssertNil(ProcessInspector.pineAppBundlePrefix(forPath: "/tmp/not-a-pine.app/evil"))
+    }
+
+    func testAgentHealthCircuitBreakerOpensBacksOffAndRecovers() {
+        var breaker = AgentHealthCircuitBreaker(
+            failureThreshold: 2,
+            baseCooldownSeconds: 60,
+            maxCooldownSeconds: 180
+        )
+        let t0 = Date(timeIntervalSince1970: 1_000)
+
+        XCTAssertFalse(breaker.isOpen(at: t0))
+        // First timeout does not trip yet.
+        XCTAssertFalse(breaker.recordTimeout(at: t0))
+        XCTAssertFalse(breaker.isOpen(at: t0))
+
+        // Second consecutive timeout trips for baseCooldown (60s).
+        XCTAssertTrue(breaker.recordTimeout(at: t0.addingTimeInterval(5)))
+        XCTAssertTrue(breaker.isOpen(at: t0.addingTimeInterval(10)))
+        XCTAssertTrue(breaker.isOpen(at: t0.addingTimeInterval(64)))
+        XCTAssertFalse(breaker.isOpen(at: t0.addingTimeInterval(66)))
+
+        // A single failed probe after cooldown re-opens immediately with 2x backoff (120s).
+        let tProbe1 = t0.addingTimeInterval(66)
+        XCTAssertTrue(breaker.recordTimeout(at: tProbe1))
+        XCTAssertTrue(breaker.isOpen(at: tProbe1.addingTimeInterval(119)))
+        XCTAssertFalse(breaker.isOpen(at: tProbe1.addingTimeInterval(121)))
+
+        // Next failed probe caps at maxCooldownSeconds (180s).
+        let tProbe2 = tProbe1.addingTimeInterval(121)
+        XCTAssertTrue(breaker.recordTimeout(at: tProbe2))
+        XCTAssertTrue(breaker.isOpen(at: tProbe2.addingTimeInterval(179)))
+        XCTAssertFalse(breaker.isOpen(at: tProbe2.addingTimeInterval(181)))
+
+        // Any real agent decision closes the breaker immediately and resets backoff.
+        breaker.recordAgentResponse()
+        XCTAssertFalse(breaker.isOpen(at: tProbe2))
+        XCTAssertEqual(breaker.tripCount, 0)
+        XCTAssertEqual(breaker.consecutiveTimeouts, 0)
+        // Requires full failureThreshold (2) again to trip.
+        XCTAssertFalse(breaker.recordTimeout(at: tProbe2.addingTimeInterval(1)))
+        XCTAssertTrue(breaker.recordTimeout(at: tProbe2.addingTimeInterval(2)))
+    }
+
     func testSubscribedBlocklistIndexAndAllowlistPrecedence() {
         let sampleList = """
         # Comment line

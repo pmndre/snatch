@@ -263,6 +263,100 @@ public enum ProcessInspector {
         return Int32(info.pbi_ppid)
     }
 
+    /// Extracts the enclosing `.../Pine.app/` bundle prefix when `path` lives inside a
+    /// `Pine.app` bundle (installed or dev build). Never matches other `.app` bundles
+    /// such as Terminal.app or Cursor.app.
+    public static func pineAppBundlePrefix(forPath path: String) -> String? {
+        let components = path.split(separator: "/", omittingEmptySubsequences: false)
+        var built = ""
+        for (idx, comp) in components.enumerated() {
+            if idx == 0 && comp.isEmpty {
+                built = ""
+                continue
+            }
+            built += "/\(comp)"
+            if comp.lowercased() == "pine.app", idx + 1 < components.count {
+                return built + "/"
+            }
+        }
+        return nil
+    }
+
+    /// Resolves the kernel PID of the local process owning an IPv4 loopback TCP socket
+    /// (`127.0.0.1:clientPort -> 127.0.0.1:serverPort`). Called only after Bearer token
+    /// authentication succeeds on `LocalHTTPServer`, never on the per-packet hot path.
+    public static func findLoopbackTCPClientPID(clientPort: UInt16, serverPort: UInt16) -> Int32? {
+        let countGuess = proc_listallpids(nil, 0)
+        guard countGuess > 0 else { return nil }
+        let capacity = Int(countGuess) + 64
+        var pids = [pid_t](repeating: 0, count: capacity)
+        let bytesWritten = proc_listallpids(&pids, Int32(capacity * MemoryLayout<pid_t>.stride))
+        guard bytesWritten > 0 else { return nil }
+        let pidCount = Int(bytesWritten) / MemoryLayout<pid_t>.stride
+        let selfPID = getpid()
+        let loopbackBE = UInt32(0x7F00_0001).bigEndian
+
+        for idx in 0..<pidCount {
+            let pid = pids[idx]
+            guard pid > 0, pid != selfPID else { continue }
+            let fdBytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
+            guard fdBytes > 0 else { continue }
+            let fdCount = Int(fdBytes) / MemoryLayout<proc_fdinfo>.stride
+            var fds = [proc_fdinfo](repeating: proc_fdinfo(), count: fdCount)
+            let actualBytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, &fds, fdBytes)
+            guard actualBytes > 0 else { continue }
+            let actualCount = Int(actualBytes) / MemoryLayout<proc_fdinfo>.stride
+
+            for fdIdx in 0..<actualCount {
+                let fd = fds[fdIdx]
+                guard fd.proc_fdtype == PROX_FDTYPE_SOCKET else { continue }
+                var si = socket_fdinfo()
+                let siSize = Int32(MemoryLayout<socket_fdinfo>.size)
+                let ret = proc_pidfdinfo(pid, fd.proc_fd, PROC_PIDFDSOCKETINFO, &si, siSize)
+                guard ret == siSize,
+                      si.psi.soi_family == AF_INET,
+                      si.psi.soi_kind == SOCKINFO_TCP else {
+                    continue
+                }
+                let ini = si.psi.soi_proto.pri_tcp.tcpsi_ini
+                let localPort = UInt16(bigEndian: UInt16(truncatingIfNeeded: ini.insi_lport))
+                let remotePort = UInt16(bigEndian: UInt16(truncatingIfNeeded: ini.insi_fport))
+                guard localPort == clientPort, remotePort == serverPort else { continue }
+                if ini.insi_laddr.ina_46.i46a_addr4.s_addr == loopbackBE
+                    && ini.insi_faddr.ina_46.i46a_addr4.s_addr == loopbackBE {
+                    return pid
+                }
+            }
+        }
+        return nil
+    }
+
+    /// Builds a `ControlPlaneIdentity` for authenticated Pine client PIDs, including any
+    /// enclosing `Pine.app/` bundle found along each client's process ancestry.
+    public static func controlPlaneIdentity(forPeerPIDs peerPIDs: [Int32]) -> ControlPlaneIdentity {
+        var pidSet = Set<Int32>()
+        var prefixSet = Set<String>()
+
+        for pid in peerPIDs where pid > 0 {
+            pidSet.insert(pid)
+            var cursor: Int32? = pid
+            var visited = Set<Int32>()
+            for _ in 0..<8 {
+                guard let current = cursor, current > 1, !visited.contains(current) else { break }
+                visited.insert(current)
+                if let path = pathForPID(current), let prefix = pineAppBundlePrefix(forPath: path) {
+                    prefixSet.insert(prefix)
+                }
+                cursor = parentPIDForPID(current)
+            }
+        }
+
+        return ControlPlaneIdentity(
+            pids: pidSet.sorted(),
+            appPrefixes: prefixSet.sorted()
+        )
+    }
+
     /// Reads argv via KERN_PROCARGS2 (clipped to 512 chars) so interpreters like node/python
     /// can be identified accurately (and Pine's own daemon is never deadlocked).
     public static func commandLineForPID(_ pid: Int32) -> String? {

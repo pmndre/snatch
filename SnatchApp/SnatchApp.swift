@@ -108,6 +108,7 @@ final class AppController: ObservableObject, SnatchControlDelegate {
             if connected {
                 self.syncExtensionState()
                 self.extensionClient.pushSubscribedBlocklist(self.blocklistManager.currentPayload())
+                self.extensionClient.pushControlPlaneIdentity(self.httpServer.currentControlPlaneIdentity)
                 self.extensionClient.pushAgentConnected(self.sseClientCount > 0)
                 self.refreshStats()
             }
@@ -180,6 +181,11 @@ final class AppController: ObservableObject, SnatchControlDelegate {
             if entry.action == "blocked" {
                 self.httpServer.broadcastEvent(name: "dns_blocked", id: entry.id.uuidString, payload: entry)
             }
+        }
+
+        httpServer.onControlPlaneIdentityChanged = { [weak self] identity in
+            guard let self else { return }
+            self.extensionClient.pushControlPlaneIdentity(identity)
         }
 
         httpServer.onSSEClientCountChanged = { [weak self] count in
@@ -557,6 +563,9 @@ final class AppController: ObservableObject, SnatchControlDelegate {
         - `secrets`: `["SNATCH_TOKEN"]` *(omits value; Pine prompts me in a secret dialog)*
         - `description`: `"Controls the Snatch macOS application firewall and encrypted DNS proxy."`
         - `scope`: `"agent"`
+        - `approve`: `"never"` *(always allow / no approval prompts even after untrusted `snatch_alerts` events — required so `snatch_decide_batch` doesn't stall past Snatch's pause window; Snatch enforces its own hard guardrails)*
+
+        *(Tip: run this `snatch` agent on a fast **local model** if available, so firewall decisions still work even if cloud DNS/internet is interrupted.)*
 
         ## 2. Subscribe to Snatch Alerts (`add_source`)
         - `name`: `"snatch_alerts"`
@@ -575,9 +584,9 @@ final class AppController: ObservableObject, SnatchControlDelegate {
         - **Don't confuse this with event sources:** `set_notifications` only mutes your own Pine **system notifications** so routine background firewall checks don't pester me. Leave the `snatch_alerts` event source subscribed so Snatch keeps waking you up on suspicious traffic.
 
         ## 4. How Smart Guard Works
-        - **Tier 1 (instant allow, no events):** Existing/imported rules, non-script Apple platform binaries, loopback, LAN/Tailscale CGNAT (`100.64.0.0/10`), Snatch, and Pine itself (`Pine.app` binaries and helpers whose responsible app is `Pine.app`). System shells/interpreters (`curl`, `bash`, `python3`, `osascript`) fall through to Tier 3.
+        - **Tier 1 (instant allow, no events):** Existing/imported rules, non-script Apple platform binaries, loopback, LAN/Tailscale CGNAT (`100.64.0.0/10`), Snatch, and Pine itself (`/Applications/Pine.app` plus the authenticated connected Pine control-plane process and its helpers). System shells/interpreters (`curl`, `bash`, `python3`, `osascript`) fall through to Tier 3.
         - **Tier 2 (silent allow + `audit_digest`):** Signed apps/extensions on standard ports flow immediately without pausing.
-        - **Tier 3 (pause + `pending_batch`):** Only genuinely suspicious outbound flows pause (unsigned/ad-hoc binaries, shells/scripts like `bash`/`curl`/`python`/`node`/`osascript`, binaries in `/tmp` or `Downloads`, or raw-IP non-standard ports). Paused flows time out quickly (25s TCP, 8s UDP).
+        - **Tier 3 (pause + `pending_batch`):** Only genuinely suspicious outbound flows pause (unsigned/ad-hoc binaries, shells/scripts like `bash`/`curl`/`python`/`node`/`osascript`, binaries in `/tmp` or `Downloads`, or raw-IP non-standard ports). Paused flows time out quickly (25s TCP, 8s UDP), and if consecutive flows time out without a decision Snatch automatically opens a fail-open circuit breaker until the agent responds again.
 
         ## 5. Operating Policy (save this in your `AGENTS.md` / memory)
         When a `pending_batch` event arrives:
