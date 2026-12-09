@@ -328,19 +328,19 @@ struct MenuBarView: View {
             return (
                 "Smart Guard",
                 "Default",
-                "Signed apps run quietly. Only suspicious traffic (unsigned binaries, scripts, /tmp, Downloads, or raw IPs) pauses for Pine."
+                "Signed apps run without interruption. Pine decides on anything suspicious (unsigned binaries, scripts, /tmp, Downloads, or raw IPs)."
             )
         case .askUser:
             return (
                 "Ask Me",
                 "No Pine",
-                "Don't use Pine? Runs the same Smart Guard filter, popping up a floating desktop alert when something suspicious tries to connect."
+                "Don't use Pine? Signed apps run freely, and a desktop alert lets you decide on anything suspicious."
             )
         case .askPine:
             return (
                 "Ask Pine (All)",
                 "Strict",
-                "Every unknown outbound connection pauses for your Pine agent, even from signed apps."
+                "Pine decides on every unknown outbound connection, even from signed apps."
             )
         case .silentAllow:
             return (
@@ -366,11 +366,11 @@ struct MenuBarView: View {
     private func modeDescription(_ mode: FirewallMode) -> String {
         switch mode {
         case .smartGuard:
-            return "Signed apps flow quietly; suspicious traffic pauses for Pine."
+            return "Signed apps run freely; Pine decides on suspicious traffic."
         case .askUser:
-            return "Signed apps flow quietly; suspicious traffic pops up a desktop alert for you."
+            return "Signed apps run freely; you decide on suspicious traffic via desktop alerts."
         case .askPine:
-            return "Every unknown outbound connection pauses for Pine."
+            return "Pine decides on every unknown outbound connection."
         case .silentAllow:
             return "Allows unknown connections silently and logs them."
         case .silentDeny:
