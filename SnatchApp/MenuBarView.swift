@@ -57,6 +57,7 @@ struct MenuBarView: View {
     @State private var blocklistHovered = false
     @State private var moreHovered = false
     @State private var hoveredMode: FirewallMode?
+    @State private var modeAnchorView: NSView?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -95,6 +96,10 @@ struct MenuBarView: View {
         .foregroundStyle(Pmndre.text)
         .tint(Pmndre.brand)
         .preferredColorScheme(.dark)
+        .onDisappear {
+            hoveredMode = nil
+            ModeTooltipPresenter.shared.hide()
+        }
     }
 
     // MARK: - Header
@@ -250,19 +255,24 @@ struct MenuBarView: View {
                 tintForSelection: { $0 == .allowAll ? Pmndre.warn : nil },
                 foregroundForTintedSelection: { _ in Pmndre.onAccent },
                 onHoverChange: { hovered in
-                    withAnimation(.easeOut(duration: 0.14)) {
-                        hoveredMode = hovered
+                    hoveredMode = hovered
+                    if let hovered, let anchor = modeAnchorView {
+                        ModeTooltipPresenter.shared.show(
+                            content: AnyView(modeHoverPopup(for: hovered)),
+                            below: anchor
+                        )
+                    } else {
+                        ModeTooltipPresenter.shared.hide()
                     }
                 }
             )
-            .overlay(alignment: .top) {
-                if let hovered = hoveredMode {
-                    modeHoverPopup(for: hovered)
-                        .offset(y: 34)
-                        .transition(.opacity.combined(with: .offset(y: -3)))
-                        .allowsHitTesting(false)
+            .background(
+                AnchorViewReader { view in
+                    if modeAnchorView !== view {
+                        modeAnchorView = view
+                    }
                 }
-            }
+            )
 
             Text(modeDescription(controller.config.mode))
                 .font(.system(size: 11))
@@ -287,7 +297,7 @@ struct MenuBarView: View {
                         .foregroundStyle(accent)
                         .padding(.horizontal, 5.5)
                         .padding(.vertical, 1.5)
-                        .background(accent.opacity(0.14), in: Capsule())
+                        .background(accent.opacity(0.16), in: Capsule())
                 }
                 Spacer(minLength: 0)
                 if mode == controller.config.mode {
@@ -301,15 +311,15 @@ struct MenuBarView: View {
                 .foregroundStyle(Pmndre.textMuted)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Pmndre.bg.opacity(0.97), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .padding(.horizontal, 11)
+        .padding(.vertical, 9)
+        .frame(width: 320, alignment: .leading)
+        .background(Pmndre.bg, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .strokeBorder(accent.opacity(0.38), lineWidth: 0.75)
+                .strokeBorder(accent.opacity(0.45), lineWidth: 0.75)
         )
-        .shadow(color: .black.opacity(0.5), radius: 14, x: 0, y: 8)
+        .preferredColorScheme(.dark)
     }
 
     private func modeHoverInfo(_ mode: FirewallMode) -> (title: String, badge: String?, detail: String) {
@@ -1150,5 +1160,107 @@ private struct FooterButton: View {
         }
         .buttonStyle(.plain)
         .onHover { hovered = $0 }
+    }
+}
+
+// MARK: - Floating Opaque Mode Tooltip Panel (above AppKit switches & MenuBarExtra)
+
+private struct AnchorViewReader: NSViewRepresentable {
+    let onResolve: (NSView) -> Void
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        DispatchQueue.main.async { onResolve(view) }
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        DispatchQueue.main.async { onResolve(nsView) }
+    }
+}
+
+private final class ModeTooltipPresenter {
+    static let shared = ModeTooltipPresenter()
+
+    private var panel: NSPanel?
+    private var hosting: NSHostingView<AnyView>?
+    private weak var observedWindow: NSWindow?
+    private var windowObservers: [NSObjectProtocol] = []
+
+    private init() {}
+
+    func show(content: AnyView, below anchorView: NSView) {
+        guard let parentWindow = anchorView.window else { return }
+        observeParentWindowIfNeeded(parentWindow)
+
+        let panel = ensurePanel()
+        let hosting: NSHostingView<AnyView>
+        if let existing = self.hosting {
+            existing.rootView = content
+            hosting = existing
+        } else {
+            let created = NSHostingView(rootView: content)
+            created.appearance = NSAppearance(named: .darkAqua)
+            panel.contentView = created
+            self.hosting = created
+            hosting = created
+        }
+
+        hosting.layoutSubtreeIfNeeded()
+        let size = hosting.fittingSize
+
+        let rectInWindow = anchorView.convert(anchorView.bounds, to: nil)
+        let rectOnScreen = parentWindow.convertToScreen(rectInWindow)
+        let x = rectOnScreen.midX - size.width / 2
+        let y = rectOnScreen.minY - size.height - 6
+
+        panel.level = NSWindow.Level(rawValue: max(parentWindow.level.rawValue + 1, NSWindow.Level.popUpMenu.rawValue))
+        panel.setFrame(NSRect(x: x, y: y, width: size.width, height: size.height), display: true)
+        panel.invalidateShadow()
+        panel.orderFrontRegardless()
+    }
+
+    func hide() {
+        panel?.orderOut(nil)
+    }
+
+    private func ensurePanel() -> NSPanel {
+        if let panel { return panel }
+        let p = NSPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 320, height: 64),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        p.level = .popUpMenu
+        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        p.isOpaque = false
+        p.backgroundColor = .clear
+        p.hasShadow = true
+        p.ignoresMouseEvents = true
+        p.hidesOnDeactivate = false
+        p.appearance = NSAppearance(named: .darkAqua)
+        self.panel = p
+        return p
+    }
+
+    private func observeParentWindowIfNeeded(_ window: NSWindow) {
+        if observedWindow === window { return }
+        for token in windowObservers {
+            NotificationCenter.default.removeObserver(token)
+        }
+        windowObservers.removeAll()
+        observedWindow = window
+
+        let names: [Notification.Name] = [
+            NSWindow.willCloseNotification,
+            NSWindow.didResignKeyNotification
+        ]
+        for name in names {
+            let token = NotificationCenter.default.addObserver(forName: name, object: window, queue: .main) { [weak self] _ in
+                self?.hide()
+            }
+            windowObservers.append(token)
+        }
     }
 }
