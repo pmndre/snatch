@@ -282,6 +282,67 @@ public enum ProcessInspector {
         return nil
     }
 
+    /// Returns true if an executable path (and optional argv string) belongs to a
+    /// running Pine app or Pine daemon (`pine service` / `pine start`).
+    public static func isPineProcess(path: String, commandLine: String?) -> Bool {
+        if pineAppBundlePrefix(forPath: path) != nil {
+            return true
+        }
+        let base = URL(fileURLWithPath: path).lastPathComponent.lowercased()
+        if base == "pine" {
+            return true
+        }
+        guard base == "node" || base == "bun" || base == "tsx",
+              let commandLine, !commandLine.isEmpty else {
+            return false
+        }
+        let tokens = commandLine.split(whereSeparator: \.isWhitespace).map(String.init)
+        var hasPineEntrypoint = false
+        var hasDaemonSubcommand = false
+        for token in tokens {
+            let lower = token.lowercased()
+            let last = URL(fileURLWithPath: token).lastPathComponent.lowercased()
+            if last == "pine" || last == "pine.js" || last == "pine.mjs" || last == "pine.cjs" {
+                hasPineEntrypoint = true
+            } else if lower == "service" || lower == "start" || lower == "daemon" {
+                hasDaemonSubcommand = true
+            }
+        }
+        return hasPineEntrypoint && hasDaemonSubcommand
+    }
+
+    /// Checks running local processes for a Pine app bundle or headless Pine CLI daemon.
+    /// Designed to be called off the main thread on popover open / mode switch.
+    public static func isPineDaemonRunning() -> Bool {
+        let countGuess = proc_listallpids(nil, 0)
+        guard countGuess > 0 else { return false }
+        let capacity = Int(countGuess) + 64
+        var pids = [pid_t](repeating: 0, count: capacity)
+        let bytesWritten = proc_listallpids(&pids, Int32(capacity * MemoryLayout<pid_t>.stride))
+        guard bytesWritten > 0 else { return false }
+        let pidCount = Int(bytesWritten) / MemoryLayout<pid_t>.stride
+        let selfPID = getpid()
+
+        for idx in 0..<pidCount {
+            let pid = pids[idx]
+            guard pid > 0, pid != selfPID else { continue }
+            guard let path = pathForPID(pid) else { continue }
+            if pineAppBundlePrefix(forPath: path) != nil {
+                return true
+            }
+            let base = URL(fileURLWithPath: path).lastPathComponent.lowercased()
+            if base == "pine" {
+                return true
+            }
+            if base == "node" || base == "bun" || base == "tsx" {
+                if isPineProcess(path: path, commandLine: commandLineForPID(pid)) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     /// Resolves the kernel PID of the local process owning an IPv4 loopback TCP socket
     /// (`127.0.0.1:clientPort -> 127.0.0.1:serverPort`). Called only after Bearer token
     /// authentication succeeds on `LocalHTTPServer`, never on the per-packet hot path.
