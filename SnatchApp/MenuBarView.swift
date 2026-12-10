@@ -754,7 +754,7 @@ struct MenuBarView: View {
                     }
                 }
 
-                if controller.wireGuardManager.profiles.count > 1 {
+                if controller.wireGuardManager.profiles.count > 1 && controller.wireGuardManager.profiles.count <= 3 {
                     FullWidthOptionalSegmentedControl(
                         items: controller.wireGuardManager.profiles,
                         selection: controller.wireGuardManager.profiles.first(where: {
@@ -769,6 +769,54 @@ struct MenuBarView: View {
                         }
                     )
                     .disabled(controller.wireGuardManager.isBusy)
+                } else if controller.wireGuardManager.profiles.count > 3 {
+                    let currentName = controller.wireGuardManager.activeProfile
+                        ?? controller.wireGuardManager.selectedProfile
+                        ?? controller.wireGuardManager.profiles.first?.name
+                        ?? ""
+                    HStack(spacing: 6) {
+                        Text("Endpoint")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(Pmndre.textMuted)
+                        Spacer()
+                        Menu {
+                            ForEach(controller.wireGuardManager.profiles) { profile in
+                                Button {
+                                    controller.wireGuardManager.selectedProfile = profile.name
+                                    if controller.wireGuardManager.isConnected {
+                                        controller.setVPNFromUI(enabled: true, profile: profile.name)
+                                    }
+                                } label: {
+                                    if profile.name == currentName {
+                                        Label(profile.name, systemImage: "checkmark")
+                                    } else {
+                                        Text(profile.name)
+                                    }
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text("\(currentName) (\(controller.wireGuardManager.profiles.count))")
+                                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                    .foregroundStyle(Pmndre.text)
+                                    .lineLimit(1)
+                                Image(systemName: "chevron.up.chevron.down")
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .foregroundStyle(Pmndre.textMuted)
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(Pmndre.sunk.opacity(0.65), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .strokeBorder(Pmndre.line.opacity(0.8), lineWidth: 0.5)
+                            )
+                        }
+                        .menuStyle(.borderlessButton)
+                        .menuIndicator(.hidden)
+                        .fixedSize()
+                        .disabled(controller.wireGuardManager.isBusy)
+                    }
                 }
             }
             .padding(.horizontal, 11)

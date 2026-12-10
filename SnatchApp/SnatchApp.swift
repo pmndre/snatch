@@ -505,7 +505,31 @@ final class AppController: ObservableObject, SnatchControlDelegate {
         guard panel.runModal() == .OK, let url = panel.url else { return }
 
         do {
-            let result = try wireGuardManager.importConfig(from: url.path)
+            let result: [String: Any]
+            if url.pathExtension.lowercased() == "zip" {
+                let (_, firstEntry, allEntries) = try WireGuardConfigParser.loadFromFile(at: url.path)
+                if allEntries.count > 1 {
+                    let firstName = ((firstEntry as NSString).lastPathComponent as NSString).deletingPathExtension
+                    let prompt = NSAlert()
+                    prompt.alertStyle = .informational
+                    prompt.messageText = "Import WireGuard Profiles"
+                    prompt.informativeText = "This archive contains \(allEntries.count) WireGuard endpoints. Import all of them so you can switch relays in Snatch, or just \(firstName)?"
+                    prompt.addButton(withTitle: "Import All (\(allEntries.count))")
+                    prompt.addButton(withTitle: "Import Only \(firstName)")
+                    prompt.addButton(withTitle: "Cancel")
+                    let choice = prompt.runModal()
+                    if choice == .alertThirdButtonReturn { return }
+                    if choice == .alertFirstButtonReturn {
+                        result = try wireGuardManager.importAllFromZip(at: url.path)
+                    } else {
+                        result = try wireGuardManager.importConfig(from: url.path)
+                    }
+                } else {
+                    result = try wireGuardManager.importConfig(from: url.path)
+                }
+            } else {
+                result = try wireGuardManager.importConfig(from: url.path)
+            }
             if let profile = result["profile"] as? String {
                 config = ruleStore.updateConfig { $0.vpnPreferredProfile = profile }
             }
@@ -934,8 +958,10 @@ final class AppController: ObservableObject, SnatchControlDelegate {
         return result
     }
 
-    func mcpImportVPNConfig(path: String, entry: String?, name: String?, activate: Bool) throws -> [String: Any] {
-        var result = try wireGuardManager.importConfig(from: path, preferredEntry: entry, customName: name)
+    func mcpImportVPNConfig(path: String, entry: String?, name: String?, activate: Bool, importAll: Bool) throws -> [String: Any] {
+        var result = importAll
+            ? try wireGuardManager.importAllFromZip(at: path)
+            : try wireGuardManager.importConfig(from: path, preferredEntry: entry, customName: name)
         if let importedProfile = result["profile"] as? String {
             let updated = ruleStore.updateConfig { $0.vpnPreferredProfile = importedProfile }
             DispatchQueue.main.async { self.config = updated }
