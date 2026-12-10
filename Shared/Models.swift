@@ -352,7 +352,7 @@ public struct SnatchConfig: Codable, Equatable, Sendable {
     public var vpnPreferredProfile: String?
 
     public init(
-        mode: FirewallMode = .smartGuard,
+        mode: FirewallMode = .askUser,
         timeoutFallback: TimeoutFallback = .deny,
         tcpTimeoutSeconds: Double = SharedConstants.defaultTCPPauseTimeout,
         udpTimeoutSeconds: Double = SharedConstants.defaultUDPPauseTimeout,
@@ -375,7 +375,7 @@ public struct SnatchConfig: Codable, Equatable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.mode = try c.decodeIfPresent(FirewallMode.self, forKey: .mode) ?? .smartGuard
+        self.mode = try c.decodeIfPresent(FirewallMode.self, forKey: .mode) ?? .askUser
         self.timeoutFallback = try c.decodeIfPresent(TimeoutFallback.self, forKey: .timeoutFallback) ?? .deny
         self.tcpTimeoutSeconds = try c.decodeIfPresent(Double.self, forKey: .tcpTimeoutSeconds) ?? SharedConstants.defaultTCPPauseTimeout
         self.udpTimeoutSeconds = try c.decodeIfPresent(Double.self, forKey: .udpTimeoutSeconds) ?? SharedConstants.defaultUDPPauseTimeout

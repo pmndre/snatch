@@ -245,8 +245,8 @@ struct MenuBarView: View {
     }
 
     private static let modeOptions: [ModeOption] = [
-        ModeOption(mode: .smartGuard, label: "Smart"),
         ModeOption(mode: .askUser, label: "Ask Me"),
+        ModeOption(mode: .smartGuard, label: "Pine"),
         ModeOption(mode: .askPine, label: "Ask All"),
         ModeOption(mode: .silentAllow, label: "Silent"),
         ModeOption(mode: .allowAll, label: "Bypass")
@@ -261,6 +261,7 @@ struct MenuBarView: View {
                     set: { controller.setModeFromUI($0) }
                 ),
                 title: { $0.label },
+                showPineLogo: { $0 == .smartGuard },
                 tintForSelection: { $0 == .allowAll ? Pmndre.warn : nil },
                 foregroundForTintedSelection: { _ in Pmndre.onAccent },
                 onHoverChange: { hovered in
@@ -335,15 +336,15 @@ struct MenuBarView: View {
         switch mode {
         case .smartGuard:
             return (
-                "Smart Guard",
-                "Default",
+                "Pine (Smart Guard)",
+                "Pine",
                 "Signed apps run without interruption. Pine decides on anything suspicious (unsigned binaries, scripts, /tmp, Downloads, or raw IPs)."
             )
         case .askUser:
             return (
                 "Ask Me",
-                "No Pine",
-                "Don't use Pine? Signed apps run freely, and a desktop alert lets you decide on anything suspicious."
+                "Default",
+                "Signed apps run freely, and a desktop alert lets you decide on anything suspicious. No Pine agent required."
             )
         case .askPine:
             return (
@@ -727,7 +728,7 @@ struct MenuBarView: View {
                     }
                 }
 
-                // Compact Endpoints bar inside WireGuard VPN (matches Blocklists bar above)
+                // Compact Endpoints bar inside WireGuard VPN (aligned under WireGuard VPN title)
                 if controller.wireGuardManager.isAvailable {
                     let count = controller.wireGuardManager.profiles.count
                     let currentName = controller.wireGuardManager.activeProfile
@@ -735,13 +736,11 @@ struct MenuBarView: View {
                         ?? controller.wireGuardManager.profiles.first?.name
                         ?? ""
                     HStack(spacing: 6) {
-                        Image(systemName: "network")
-                            .font(.system(size: 9.5))
-                            .foregroundStyle(Pmndre.faint)
                         Text(count == 1 ? "1 endpoint configured" : "\(count) endpoints available")
                             .font(.system(size: 10.5))
                             .foregroundStyle(Pmndre.textMuted)
                             .lineLimit(1)
+                            .padding(.leading, 17)
                         Spacer()
                         Menu {
                             ForEach(controller.wireGuardManager.profiles) { profile in
@@ -803,57 +802,59 @@ struct MenuBarView: View {
             .padding(.horizontal, 11)
             .padding(.vertical, 9)
 
-            cardDivider
+            // Row 4 (Pine modes only): Pine Agent SSE + Copy Pine Info
+            if controller.config.mode == .smartGuard || controller.config.mode == .askPine {
+                cardDivider
 
-            // Row 4: Pine Agent SSE + Copy Pine Info
-            HStack(spacing: 10) {
-                statusDot(active: controller.sseClientCount > 0, warning: false)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("Pine Agent")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(Pmndre.text)
-                    Text(pineStatusText)
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(Pmndre.textMuted)
-                }
-                Spacer()
-                Button {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(controller.pineSetupInstructions(), forType: .string)
-                    copiedFeedback = true
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                        copiedFeedback = false
+                HStack(spacing: 10) {
+                    statusDot(active: controller.sseClientCount > 0, warning: false)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Pine Agent")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(Pmndre.text)
+                        Text(pineStatusText)
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(Pmndre.textMuted)
                     }
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: copiedFeedback ? "checkmark" : "doc.on.doc")
-                            .font(.system(size: 10, weight: .semibold))
-                        Text(copiedFeedback ? "Copied" : "Copy Pine Info")
-                            .font(.system(size: 11, weight: .medium))
+                    Spacer()
+                    Button {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(controller.pineSetupInstructions(), forType: .string)
+                        copiedFeedback = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                            copiedFeedback = false
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: copiedFeedback ? "checkmark" : "doc.on.doc")
+                                .font(.system(size: 10, weight: .semibold))
+                            Text(copiedFeedback ? "Copied" : "Copy Pine Info")
+                                .font(.system(size: 11, weight: .medium))
+                        }
+                        .foregroundStyle(copiedFeedback ? Pmndre.brand : (copyHovered ? Pmndre.text : Pmndre.textMuted))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(
+                            copiedFeedback
+                                ? Pmndre.brand.opacity(0.14)
+                                : (copyHovered ? Pmndre.hoverHigh : Pmndre.sunk.opacity(0.65)),
+                            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .strokeBorder(
+                                    copiedFeedback ? Pmndre.brand.opacity(0.35) : Pmndre.line.opacity(0.8),
+                                    lineWidth: 0.5
+                                )
+                        )
+                        .contentShape(Rectangle())
                     }
-                    .foregroundStyle(copiedFeedback ? Pmndre.brand : (copyHovered ? Pmndre.text : Pmndre.textMuted))
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(
-                        copiedFeedback
-                            ? Pmndre.brand.opacity(0.14)
-                            : (copyHovered ? Pmndre.hoverHigh : Pmndre.sunk.opacity(0.65)),
-                        in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .strokeBorder(
-                                copiedFeedback ? Pmndre.brand.opacity(0.35) : Pmndre.line.opacity(0.8),
-                                lineWidth: 0.5
-                            )
-                    )
-                    .contentShape(Rectangle())
+                    .buttonStyle(.plain)
+                    .onHover { copyHovered = $0 }
                 }
-                .buttonStyle(.plain)
-                .onHover { copyHovered = $0 }
+                .padding(.horizontal, 11)
+                .padding(.vertical, 9)
             }
-            .padding(.horizontal, 11)
-            .padding(.vertical, 9)
         }
         .background(Pmndre.surface.opacity(0.68), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay(
@@ -1084,6 +1085,32 @@ struct MenuBarView: View {
     }
 }
 
+// MARK: - PMNDRE / Pine Logo Mark
+
+/// Exact PMNDRE / Pine grid mark (800×800 viewBox).
+private struct PineLogoMark: Shape {
+    func path(in rect: CGRect) -> Path {
+        let sx = rect.width / 800.0
+        let sy = rect.height / 800.0
+        func block(_ x: CGFloat, _ y: CGFloat, _ w: CGFloat, _ h: CGFloat) -> CGRect {
+            CGRect(x: rect.minX + x * sx, y: rect.minY + y * sy, width: w * sx, height: h * sy)
+        }
+        var p = Path()
+        p.addRect(block(280, 560, 240, 240))
+        p.addRect(block(280, 280, 240, 240))
+        p.addRect(block(0, 280, 240, 240))
+        p.move(to: CGPoint(x: rect.minX + 560 * sx, y: rect.minY))
+        p.addLine(to: CGPoint(x: rect.minX + 280 * sx, y: rect.minY))
+        p.addLine(to: CGPoint(x: rect.minX + 280 * sx, y: rect.minY + 240 * sy))
+        p.addLine(to: CGPoint(x: rect.minX + 560 * sx, y: rect.minY + 240 * sy))
+        p.addLine(to: CGPoint(x: rect.minX + 560 * sx, y: rect.minY + 520 * sy))
+        p.addLine(to: CGPoint(x: rect.minX + 800 * sx, y: rect.minY + 520 * sy))
+        p.addLine(to: CGPoint(x: rect.minX + 800 * sx, y: rect.minY))
+        p.closeSubpath()
+        return p
+    }
+}
+
 // MARK: - Full-Width Segmented Controls
 
 private struct FullWidthSegmentedControl<Item: Identifiable & Equatable>: View where Item.ID: Hashable {
@@ -1092,6 +1119,7 @@ private struct FullWidthSegmentedControl<Item: Identifiable & Equatable>: View w
     let items: [Item]
     @Binding var selection: Item.ID
     let title: (Item) -> String
+    var showPineLogo: ((Item.ID) -> Bool) = { _ in false }
     var tintForSelection: ((Item.ID) -> Color?) = { _ in nil }
     var foregroundForTintedSelection: ((Item.ID) -> Color) = { _ in Pmndre.onAccent }
     var onHoverChange: ((Item.ID?) -> Void) = { _ in }
@@ -1108,8 +1136,14 @@ private struct FullWidthSegmentedControl<Item: Identifiable & Equatable>: View w
                         selection = item.id
                     }
                 } label: {
-                    Text(title(item))
-                        .font(.system(size: 11.5, weight: isSelected ? .semibold : .regular))
+                    HStack(spacing: 4) {
+                        if showPineLogo(item.id) {
+                            PineLogoMark()
+                                .frame(width: 9, height: 9)
+                        }
+                        Text(title(item))
+                    }
+                    .font(.system(size: 11.5, weight: isSelected ? .semibold : .regular))
                         .foregroundStyle(
                             isSelected
                                 ? (customTint != nil ? foregroundForTintedSelection(item.id) : Pmndre.brand)
