@@ -14,7 +14,7 @@ settings:
     MACOSX_DEPLOYMENT_TARGET: "15.0"
     ENABLE_HARDENED_RUNTIME: YES
     GENERATE_INFOPLIST_FILE: NO
-    CURRENT_PROJECT_VERSION: "8"
+    CURRENT_PROJECT_VERSION: "9"
     OTHER_LDFLAGS: "$(inherited) -lbsm"
 
 targets:
@@ -57,6 +57,10 @@ targets:
     sources:
       - path: Shared
       - path: SnatchExtension
+    preBuildScripts:
+      - name: Build Embedded WireGuardGo
+        script: "\"${SRCROOT}/scripts/build-wireguard-go.sh\""
+        basedOnDependencyAnalysis: false
     settings:
       base:
         PRODUCT_NAME: dev.drcmda.snatch.network
@@ -66,11 +70,15 @@ targets:
         INFOPLIST_FILE: SnatchExtension/Info.plist
         CODE_SIGN_ENTITLEMENTS: SnatchExtension/SnatchExtension.entitlements
         SKIP_INSTALL: YES
+        SWIFT_INCLUDE_PATHS: "$(inherited) $(SRCROOT)/WireGuardGo"
+        LIBRARY_SEARCH_PATHS: "$(inherited) $(SRCROOT)/build/wireguard-go"
+        OTHER_LDFLAGS: "$(inherited) -lwg-go -lresolv"
     dependencies:
       - sdk: NetworkExtension.framework
       - sdk: Security.framework
       - sdk: Network.framework
       - sdk: CryptoKit.framework
+      - sdk: SystemConfiguration.framework
 
   SnatchCoreTests:
     type: bundle.unit-test
@@ -94,6 +102,7 @@ targets:
       - sdk: Security.framework
       - sdk: CryptoKit.framework
       - sdk: Network.framework
+      - sdk: NetworkExtension.framework
 
 schemes:
   Snatch:

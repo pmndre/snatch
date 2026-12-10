@@ -1,0 +1,4 @@
+module WireGuardGo {
+    header "wireguard.h"
+    export *
+}

@@ -55,6 +55,7 @@ struct MenuBarView: View {
     @State private var copiedMCPFeedback = false
     @State private var copiedTokenFeedback = false
     @State private var copyHovered = false
+    @State private var vpnImportHovered = false
     @State private var blocklistHovered = false
     @State private var moreHovered = false
     @State private var hoveredMode: FirewallMode?
@@ -664,24 +665,54 @@ struct MenuBarView: View {
 
             cardDivider
 
-            // Row 3 (conditional): WireGuard VPN (auto-discovered from standard wg-quick dirs)
-            if controller.wireGuardManager.isAvailable {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 10) {
-                        statusDot(
-                            active: controller.wireGuardManager.isConnected,
-                            warning: controller.wireGuardManager.isBusy
-                        )
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text("WireGuard VPN")
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(Pmndre.text)
-                            Text(vpnStatusText)
-                                .font(.system(size: 10.5, design: .monospaced))
-                                .foregroundStyle(controller.wireGuardManager.isConnected ? Pmndre.brand.opacity(0.9) : Pmndre.textMuted)
-                                .lineLimit(1)
+            // Row 3: Built-in native WireGuard VPN (always visible — 1-click .conf / .zip import)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 10) {
+                    statusDot(
+                        active: controller.wireGuardManager.isConnected,
+                        warning: controller.wireGuardManager.isBusy
+                    )
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("WireGuard VPN")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(Pmndre.text)
+                        Text(vpnStatusText)
+                            .font(.system(size: 10.5, design: controller.wireGuardManager.isAvailable ? .monospaced : .default))
+                            .foregroundStyle(controller.wireGuardManager.isConnected ? Pmndre.brand.opacity(0.9) : Pmndre.textMuted)
+                            .lineLimit(1)
+                    }
+                    Spacer()
+                    if controller.wireGuardManager.isAvailable {
+                        Menu {
+                            Button("Import .conf or .zip…") {
+                                controller.importVPNConfigFromUI()
+                            }
+                            if let current = controller.wireGuardManager.activeProfile ?? controller.wireGuardManager.selectedProfile {
+                                Divider()
+                                Button("Remove \"\(current)\"", role: .destructive) {
+                                    controller.removeVPNProfileFromUI(name: current)
+                                }
+                            }
+                        } label: {
+                            Image(systemName: "plus")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(vpnImportHovered ? Pmndre.text : Pmndre.textMuted)
+                                .frame(width: 22, height: 20)
+                                .background(
+                                    vpnImportHovered ? Pmndre.hoverHigh : Pmndre.sunk.opacity(0.65),
+                                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .strokeBorder(Pmndre.line.opacity(0.8), lineWidth: 0.5)
+                                )
                         }
-                        Spacer()
+                        .menuStyle(.borderlessButton)
+                        .menuIndicator(.hidden)
+                        .fixedSize()
+                        .onHover { vpnImportHovered = $0 }
+                        .help("Import or manage WireGuard profiles")
+
                         if controller.wireGuardManager.isBusy {
                             ProgressView()
                                 .controlSize(.small)
@@ -695,30 +726,55 @@ struct MenuBarView: View {
                         .toggleStyle(.switch)
                         .controlSize(.mini)
                         .disabled(controller.wireGuardManager.isBusy)
-                    }
-
-                    if controller.wireGuardManager.profiles.count > 1 {
-                        FullWidthOptionalSegmentedControl(
-                            items: controller.wireGuardManager.profiles,
-                            selection: controller.wireGuardManager.profiles.first(where: {
-                                $0.name == (controller.wireGuardManager.activeProfile ?? controller.wireGuardManager.selectedProfile)
-                            }),
-                            title: { $0.name },
-                            onSelect: { profile in
-                                controller.wireGuardManager.selectedProfile = profile.name
-                                if controller.wireGuardManager.isConnected {
-                                    controller.setVPNFromUI(enabled: true, profile: profile.name)
-                                }
+                    } else {
+                        Button {
+                            controller.importVPNConfigFromUI()
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "square.and.arrow.down")
+                                    .font(.system(size: 10, weight: .semibold))
+                                Text("Import…")
+                                    .font(.system(size: 11, weight: .medium))
                             }
-                        )
-                        .disabled(controller.wireGuardManager.isBusy)
+                            .foregroundStyle(vpnImportHovered ? Pmndre.text : Pmndre.textMuted)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(
+                                vpnImportHovered ? Pmndre.hoverHigh : Pmndre.sunk.opacity(0.65),
+                                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .strokeBorder(Pmndre.line.opacity(0.8), lineWidth: 0.5)
+                            )
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .onHover { vpnImportHovered = $0 }
                     }
                 }
-                .padding(.horizontal, 11)
-                .padding(.vertical, 9)
 
-                cardDivider
+                if controller.wireGuardManager.profiles.count > 1 {
+                    FullWidthOptionalSegmentedControl(
+                        items: controller.wireGuardManager.profiles,
+                        selection: controller.wireGuardManager.profiles.first(where: {
+                            $0.name == (controller.wireGuardManager.activeProfile ?? controller.wireGuardManager.selectedProfile)
+                        }),
+                        title: { $0.name },
+                        onSelect: { profile in
+                            controller.wireGuardManager.selectedProfile = profile.name
+                            if controller.wireGuardManager.isConnected {
+                                controller.setVPNFromUI(enabled: true, profile: profile.name)
+                            }
+                        }
+                    )
+                    .disabled(controller.wireGuardManager.isBusy)
+                }
             }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 9)
+
+            cardDivider
 
             // Row 4: Pine Agent SSE + Copy Pine Info
             HStack(spacing: 10) {
@@ -798,13 +854,30 @@ struct MenuBarView: View {
         if controller.wireGuardManager.isBusy {
             return controller.wireGuardManager.isConnected ? "Disconnecting…" : "Connecting…"
         }
+        if !controller.wireGuardManager.isAvailable {
+            return "Import .conf or .zip"
+        }
         if let active = controller.wireGuardManager.activeProfile {
+            let rx = controller.wireGuardManager.rxBytes
+            let tx = controller.wireGuardManager.txBytes
+            if rx > 0 || tx > 0 {
+                return "\(active) · ↓\(formatBytes(rx)) ↑\(formatBytes(tx))"
+            }
             return active
         }
         if let selected = controller.wireGuardManager.selectedProfile {
             return "Off · \(selected)"
         }
         return "Off"
+    }
+
+    private func formatBytes(_ bytes: UInt64) -> String {
+        if bytes < 1024 { return "\(bytes)B" }
+        let kb = Double(bytes) / 1024.0
+        if kb < 1024 { return String(format: "%.0fK", kb) }
+        let mb = kb / 1024.0
+        if mb < 1024 { return String(format: "%.1fM", mb) }
+        return String(format: "%.2fG", mb / 1024.0)
     }
 
     private var pineStatusText: String {

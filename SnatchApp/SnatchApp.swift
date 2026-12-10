@@ -3,6 +3,7 @@ import Combine
 import Foundation
 import ServiceManagement
 import SwiftUI
+import UniformTypeIdentifiers
 
 final class AppController: ObservableObject, SnatchControlDelegate {
     let ruleStore: RuleStore
@@ -485,6 +486,49 @@ final class AppController: ObservableObject, SnatchControlDelegate {
         }
     }
 
+    func importVPNConfigFromUI() {
+        let panel = NSOpenPanel()
+        panel.title = "Import WireGuard Configuration"
+        panel.message = "Select a WireGuard .conf file or provider .zip archive (e.g. Mullvad)."
+        panel.prompt = "Import"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        var allowed: [UTType] = [.zip]
+        if let confType = UTType(filenameExtension: "conf") {
+            allowed.append(confType)
+        }
+        panel.allowedContentTypes = allowed
+        panel.directoryURL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+
+        NSApp.activate(ignoringOtherApps: true)
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+
+        do {
+            let result = try wireGuardManager.importConfig(from: url.path)
+            if let profile = result["profile"] as? String {
+                config = ruleStore.updateConfig { $0.vpnPreferredProfile = profile }
+            }
+        } catch {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "Could not import WireGuard config"
+            alert.informativeText = error.localizedDescription
+            alert.runModal()
+        }
+    }
+
+    func removeVPNProfileFromUI(name: String) {
+        do {
+            _ = try wireGuardManager.removeProfile(named: name)
+            if config.vpnPreferredProfile == name {
+                config = ruleStore.updateConfig { $0.vpnPreferredProfile = wireGuardManager.selectedProfile }
+            }
+        } catch {
+            serverError = "WireGuard: \(error.localizedDescription)"
+        }
+    }
+
     func setLaunchAtLogin(_ enabled: Bool) {
         do {
             if enabled {
@@ -555,8 +599,6 @@ final class AppController: ObservableObject, SnatchControlDelegate {
         let tokenPath = ruleStore.configDirectory.appendingPathComponent("token").path
         let bridgePath = Bundle.main.url(forResource: "snatch-mcp-stdio", withExtension: "py")?.path
             ?? "/Applications/Snatch.app/Contents/Resources/snatch-mcp-stdio.py"
-        let wgHelperPath = Bundle.main.url(forResource: "patch-mullvad-wg", withExtension: "py")?.path
-            ?? "/Applications/Snatch.app/Contents/Resources/patch-mullvad-wg.py"
         return """
         Set yourself up as my macOS firewall & encrypted DNS guardian using Snatch (already installed and running locally in `smart_guard` mode).
 
@@ -611,18 +653,16 @@ final class AppController: ObservableObject, SnatchControlDelegate {
         3. For routine decisions handled autonomously, reply with `NO_REPLY` so you don't interrupt me.
         4. Never bypass or disable the firewall.
 
-        ## 6. WireGuard VPN + Tailscale Setup (when asked to set up VPN)
+        ## 6. Built-In Native WireGuard VPN + Tailscale Setup (when asked to set up VPN)
+        Snatch includes a built-in native WireGuard VPN (`NEPacketTunnelProvider` with embedded `wireguard-go`) — **zero Homebrew, zero `wg-quick`, zero `sudo`, and zero Touch ID prompts on toggle.**
         If I ask you to configure WireGuard (e.g. Mullvad) alongside Snatch and Tailscale:
-        1. Ensure `wireguard-tools` is installed (`brew install wireguard-tools`).
-        2. **Never read, open, or print any WireGuard `.conf` file or private key.** Instead, run Snatch's bundled helper script to prepare the downloaded `.conf` or `.zip` directly into `/opt/homebrew/etc/wireguard/<name>.conf` (mode `0600`):
-        ```bash
-        python3 "\(wgHelperPath)" ~/Downloads/<mullvad-config>.conf /opt/homebrew/etc/wireguard/<profile>.conf
-        ```
-        3. **Why this helper is required (do NOT hand-edit a raw Mullvad `.conf`):**
-           - **Strips `DNS =`:** Lets Snatch's Encrypted DNS (DoH/DoT) encrypt public DNS through the WireGuard tunnel while Snatch automatically passes `*.ts.net` and single-label hostnames through to Tailscale MagicDNS (`100.100.100.100`).
-           - **Preserves `AllowedIPs = 0.0.0.0/0, ::/0` + adds `PersistentKeepalive = 25`:** Keeps full-tunnel routing while Tailscale's more-specific `100.64.0.0/10` and LAN routes stay direct.
-           - **Installs macOS `-ifscope` physical-interface route hooks (`PostUp`/`PreDown`):** `wg-quick`'s `0/1` & `128.0/1` split-default routes otherwise break `IP_BOUND_IF` sockets on `en0`, causing Tailscale's `IPNExtension` to fail with `network is unreachable` when starting while WireGuard is up. Snatch's VPN toggle also applies this `-ifscope` fix automatically for any profile toggled from the menu bar.
-        4. **Never add passwordless `sudoers` rules for `wg-quick`** (WireGuard configs support root `PreUp`/`PostUp` hooks). Tell me to toggle the VPN profile from Snatch's menu bar UI (which prompts via Touch ID / admin password).
+        1. **Never read, open, or print any WireGuard `.conf` file or private key.**
+        2. Pass the downloaded `.conf` or `.zip` path directly to Snatch's MCP tool:
+           - `snatch_import_vpn_config(path: "~/Downloads/<file.conf or .zip>", entry: "<optional relay>", activate: true)`
+        3. **What Snatch handles automatically:**
+           - Extracts and validates the config from `.conf` or `.zip`, strips `DNS =` and all shell hooks (`PreUp`/`PostUp`/`PreDown`/`PostDown`), and stores the sanitized profile in `~/.config/snatch/vpn/` (mode `0600`).
+           - Uses macOS native packet tunnel routing (`excludeLocalNetworks = true` + Tailscale `100.64.0.0/10` and endpoint IP exclusions) so Tailscale, LAN, and Snatch Encrypted DNS (DoH/DoT + Tailscale MagicDNS passthrough) work seamlessly together with zero route hacks.
+        4. The very first time a native tunnel is enabled on a Mac, macOS shows a one-time "Allow Snatch to add VPN configurations" dialog. After I click Allow, `snatch_set_vpn` and the menu bar toggle work instantaneously with zero prompts.
 
         ## 7. Verify Connection
         Once I approve and paste the token, call `snatch_status` and confirm `xpc_connected: true`, `filter_running: true`, `dns_proxy_running: true`, `sse_clients >= 1`, and `mode: "smart_guard"`.
@@ -891,6 +931,32 @@ final class AppController: ObservableObject, SnatchControlDelegate {
                 active_profile: result["active_profile"] as? String
             )
         )
+        return result
+    }
+
+    func mcpImportVPNConfig(path: String, entry: String?, name: String?, activate: Bool) throws -> [String: Any] {
+        var result = try wireGuardManager.importConfig(from: path, preferredEntry: entry, customName: name)
+        if let importedProfile = result["profile"] as? String {
+            let updated = ruleStore.updateConfig { $0.vpnPreferredProfile = importedProfile }
+            DispatchQueue.main.async { self.config = updated }
+            if activate {
+                let vpnStatus = try mcpSetVPN(enabled: true, profile: importedProfile)
+                result["activated"] = true
+                result["vpn"] = vpnStatus
+            } else {
+                result["activated"] = false
+            }
+        }
+        return result
+    }
+
+    func mcpRemoveVPNConfig(profile: String) throws -> [String: Any] {
+        let result = try wireGuardManager.removeProfile(named: profile)
+        if ruleStore.currentConfig().vpnPreferredProfile == profile {
+            let next = (result["profiles"] as? [String])?.first
+            let updated = ruleStore.updateConfig { $0.vpnPreferredProfile = next }
+            DispatchQueue.main.async { self.config = updated }
+        }
         return result
     }
 
