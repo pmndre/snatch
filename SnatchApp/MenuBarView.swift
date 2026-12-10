@@ -245,8 +245,8 @@ struct MenuBarView: View {
     }
 
     private static let modeOptions: [ModeOption] = [
-        ModeOption(mode: .askUser, label: "Ask Me"),
         ModeOption(mode: .smartGuard, label: "Pine"),
+        ModeOption(mode: .askUser, label: "Ask Me"),
         ModeOption(mode: .askPine, label: "Ask All"),
         ModeOption(mode: .silentAllow, label: "Silent"),
         ModeOption(mode: .allowAll, label: "Bypass")
