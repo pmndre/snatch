@@ -157,6 +157,18 @@ final class ExtensionClient: NSObject, SnatchHostXPCProtocol {
         }
     }
 
+    func pushTailscaleDNS(_ snapshot: TailscaleMagicDNSSnapshot, completion: ((Bool) -> Void)? = nil) {
+        guard let data = try? JSONCodec.makeEncoder().encode(snapshot) else {
+            completion?(false)
+            return
+        }
+        queue.async { [weak self] in
+            self?.proxy()?.updateTailscaleDNS(data) { ok in
+                completion?(ok)
+            }
+        }
+    }
+
     func pushAgentConnected(_ connected: Bool, completion: ((Bool) -> Void)? = nil) {
         queue.async { [weak self] in
             self?.proxy()?.setAgentConnected(connected) { ok in

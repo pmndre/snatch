@@ -49,6 +49,8 @@ final class ExtensionCore: NSObject, NSXPCListenerDelegate, SnatchExtensionXPCPr
     private var rules: [FirewallRule] = []
     private var compiledRules = CompiledRuleTable()
     private var subscribedBlocklist = DomainBlocklistIndex()
+    private var tailscaleDNS = TailscaleMagicDNSSnapshot()
+    private var nativeVPNRunning = false
     private var stats = ExtensionStats()
     private var agentConnected = false
     private var controlPlane = ControlPlaneIdentity()
@@ -199,6 +201,21 @@ final class ExtensionCore: NSObject, NSXPCListenerDelegate, SnatchExtensionXPCPr
                 self.logger.info("Updated subscribed DNS blocklist (\(index.count) domains)")
                 reply(true)
             }
+        }
+    }
+
+    func updateTailscaleDNS(_ jsonData: Data, reply: @escaping (Bool) -> Void) {
+        do {
+            let decoded = try JSONCodec.makeDecoder().decode(TailscaleMagicDNSSnapshot.self, from: jsonData)
+            stateQueue.async { [weak self] in
+                guard let self else { reply(false); return }
+                self.tailscaleDNS = decoded
+                self.logger.info("Updated Tailscale MagicDNS map (suffix=\(decoded.suffix, privacy: .public), hosts=\(decoded.hosts.count))")
+                reply(true)
+            }
+        } catch {
+            logger.error("Failed to decode TailscaleMagicDNSSnapshot: \(error.localizedDescription, privacy: .public)")
+            reply(false)
         }
     }
 
@@ -353,6 +370,58 @@ final class ExtensionCore: NSObject, NSXPCListenerDelegate, SnatchExtensionXPCPr
                 self.stopIPCListenerIfIdleLocked()
             }
         }
+    }
+
+    func setNativeVPNRunning(_ running: Bool) {
+        stateQueue.async { [weak self] in
+            self?.nativeVPNRunning = running
+        }
+    }
+
+    var isNativeVPNRunning: Bool {
+        stateQueue.sync { nativeVPNRunning }
+    }
+
+    /// Synthesizes an RFC 1035 DNS answer from the host-synced Tailscale MagicDNS peer table.
+    /// Used when `PacketTunnelProvider` is active in the same extension process and macOS NECP
+    /// denies `DNSProxyProvider` direct socket access to Tailscale's `utun` (`100.100.100.100`).
+    func synthesizeTailscaleMagicDNS(for queryData: Data) -> (response: Data, upstream: String)? {
+        guard let question = DNSWireParser.parseQuestion(from: queryData) else { return nil }
+        let domain = RuleEngine.normalizeDomain(question.domain)
+        guard !domain.isEmpty else { return nil }
+
+        let snapshot: TailscaleMagicDNSSnapshot = stateQueue.sync { tailscaleDNS }
+        guard !snapshot.isEmpty else { return nil }
+
+        if let record = snapshot.hosts[domain] {
+            // Match Tailscale MagicDNS behavior on macOS: return IPv4 for A queries, and
+            // IPv6 for AAAA only when no IPv4 address exists (avoids Happy Eyeballs stalls
+            // when a peer's IPv6 ULA isn't actively routed). Other record types (HTTPS/SRV)
+            // get an instant NOERROR/NODATA response.
+            let ipv6s = record.ipv4.isEmpty ? record.ipv6 : []
+            guard let wire = DNSWireParser.synthesizeAddressResponse(
+                for: queryData,
+                ipv4s: record.ipv4,
+                ipv6s: ipv6s,
+                ttl: 30,
+                rcode: 0
+            ) else { return nil }
+            return (wire, "tailscale_magicdns")
+        }
+
+        if !snapshot.suffix.isEmpty,
+           (domain == snapshot.suffix || domain.hasSuffix(".\(snapshot.suffix)")) {
+            let isDNSSDProbe = domain.contains("._dns-sd._udp.")
+            let rcode: UInt8 = isDNSSDProbe ? 0 : 3 // NODATA for DNS-SD probes, NXDOMAIN otherwise
+            guard let wire = DNSWireParser.synthesizeAddressResponse(
+                for: queryData,
+                ttl: 30,
+                rcode: rcode
+            ) else { return nil }
+            return (wire, isDNSSDProbe ? "tailscale_magicdns" : "tailscale_magicdns_nxdomain")
+        }
+
+        return nil
     }
 
     // MARK: - Shared In-Memory DNS Cache (DNSProxy -> FilterDataProvider)

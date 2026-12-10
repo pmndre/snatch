@@ -36,6 +36,10 @@ final class AppController: ObservableObject, SnatchControlDelegate {
     private var statsGeneration = 0
     private let batchQueue = DispatchQueue(label: "dev.drcmda.snatch.batch")
     private let pineCheckQueue = DispatchQueue(label: "dev.drcmda.snatch.pine-check", qos: .utility)
+    private let tailscaleSyncQueue = DispatchQueue(label: "dev.drcmda.snatch.tailscale-dns", qos: .utility)
+    private var lastTailscaleSnapshot: TailscaleMagicDNSSnapshot?
+    private var lastTailscaleSyncAt: Date = .distantPast
+    private var tailscaleSyncTimer: Timer?
     private var batchWorkItem: DispatchWorkItem?
     private var lastBatchSentAt: Date = .distantPast
     private var seenAuditPairs = Set<String>()
@@ -71,7 +75,11 @@ final class AppController: ObservableObject, SnatchControlDelegate {
             .store(in: &cancellables)
         wireGuardManager.objectWillChange
             .receive(on: RunLoop.main)
-            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .sink { [weak self] _ in
+                guard let self else { return }
+                self.objectWillChange.send()
+                self.updateTailscaleSyncTimer()
+            }
             .store(in: &cancellables)
         blocklistManager.objectWillChange
             .receive(on: RunLoop.main)
@@ -123,6 +131,7 @@ final class AppController: ObservableObject, SnatchControlDelegate {
                 self.extensionClient.pushSubscribedBlocklist(self.blocklistManager.currentPayload())
                 self.extensionClient.pushControlPlaneIdentity(self.httpServer.currentControlPlaneIdentity)
                 self.extensionClient.pushAgentConnected(self.sseClientCount > 0)
+                self.refreshTailscaleMagicDNS(force: true)
                 self.refreshStats()
             }
         }
@@ -303,6 +312,70 @@ final class AppController: ObservableObject, SnatchControlDelegate {
         }
         blocklistManager.startAutoRefresh()
         refreshPineRunningStatus()
+        refreshTailscaleMagicDNS(force: true)
+        updateTailscaleSyncTimer()
+    }
+
+    private static func findTailscaleCLI() -> String? {
+        let candidates = [
+            "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+            "/opt/homebrew/bin/tailscale",
+            "/usr/local/bin/tailscale"
+        ]
+        let fm = FileManager.default
+        return candidates.first { fm.isExecutableFile(atPath: $0) }
+    }
+
+    private func updateTailscaleSyncTimer() {
+        let shouldPoll = wireGuardManager.isConnected && Self.findTailscaleCLI() != nil
+        if shouldPoll {
+            guard tailscaleSyncTimer == nil else { return }
+            refreshTailscaleMagicDNS(force: false)
+            tailscaleSyncTimer = Timer.scheduledTimer(withTimeInterval: 60.0, repeats: true) { [weak self] _ in
+                self?.refreshTailscaleMagicDNS(force: false)
+            }
+        } else {
+            tailscaleSyncTimer?.invalidate()
+            tailscaleSyncTimer = nil
+        }
+    }
+
+    /// Syncs the local Tailscale MagicDNS peer table to the System Extension so `*.ts.net`
+    /// resolution stays instant even when Snatch's native WireGuard `PacketTunnelProvider`
+    /// shares the extension process with `DNSProxyProvider` (where macOS NECP blocks utun access).
+    func refreshTailscaleMagicDNS(force: Bool) {
+        guard let cli = Self.findTailscaleCLI() else { return }
+        tailscaleSyncQueue.async { [weak self] in
+            guard let self else { return }
+            let now = Date()
+            if !force && now.timeIntervalSince(self.lastTailscaleSyncAt) < 15.0 {
+                return
+            }
+            self.lastTailscaleSyncAt = now
+
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: cli)
+            proc.arguments = ["status", "--json"]
+            let stdout = Pipe()
+            let stderr = Pipe()
+            proc.standardOutput = stdout
+            proc.standardError = stderr
+            do {
+                try proc.run()
+            } catch {
+                return
+            }
+            let data = stdout.fileHandleForReading.readDataToEndOfFile()
+            proc.waitUntilExit()
+            guard proc.terminationStatus == 0,
+                  let snapshot = TailscaleMagicDNSParser.parse(statusJSONData: data) else {
+                return
+            }
+            if force || snapshot != self.lastTailscaleSnapshot {
+                self.lastTailscaleSnapshot = snapshot
+                self.extensionClient.pushTailscaleDNS(snapshot)
+            }
+        }
     }
 
     /// Detects whether Pine (desktop app or CLI daemon) is running locally so Pine mode
@@ -350,6 +423,7 @@ final class AppController: ObservableObject, SnatchControlDelegate {
             refreshStats()
             wireGuardManager.refresh()
             refreshPineRunningStatus()
+            refreshTailscaleMagicDNS(force: false)
             popoverRefreshTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
                 self?.refreshStats()
                 self?.wireGuardManager.refresh()

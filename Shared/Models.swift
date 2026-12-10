@@ -577,6 +577,88 @@ public struct ExtensionStats: Codable, Equatable, Sendable {
     }
 }
 
+public struct TailscaleMagicDNSRecord: Codable, Equatable, Sendable {
+    public var ipv4: [String]
+    public var ipv6: [String]
+
+    public init(ipv4: [String] = [], ipv6: [String] = []) {
+        self.ipv4 = ipv4
+        self.ipv6 = ipv6
+    }
+}
+
+public struct TailscaleMagicDNSSnapshot: Codable, Equatable, Sendable {
+    public var suffix: String
+    public var hosts: [String: TailscaleMagicDNSRecord]
+
+    public init(suffix: String = "", hosts: [String: TailscaleMagicDNSRecord] = [:]) {
+        self.suffix = suffix
+        self.hosts = hosts
+    }
+
+    public var isEmpty: Bool {
+        suffix.isEmpty && hosts.isEmpty
+    }
+}
+
+public enum TailscaleMagicDNSParser {
+    /// Parses `tailscale status --json` output into a lightweight MagicDNS peer map
+    /// (both lowercased FQDN like `host.tailXXXX.ts.net` and short label like `host`).
+    public static func parse(statusJSONData: Data) -> TailscaleMagicDNSSnapshot? {
+        guard let root = try? JSONSerialization.jsonObject(with: statusJSONData) as? [String: Any] else {
+            return nil
+        }
+
+        let rawSuffix = (root["MagicDNSSuffix"] as? String) ?? ""
+        let suffix = rawSuffix.trimmingCharacters(in: CharacterSet(charactersIn: ". \t\n\r")).lowercased()
+        var hosts: [String: TailscaleMagicDNSRecord] = [:]
+
+        func ingestNode(_ node: [String: Any]) {
+            guard let ips = node["TailscaleIPs"] as? [String], !ips.isEmpty else { return }
+            var ipv4: [String] = []
+            var ipv6: [String] = []
+            for ip in ips {
+                if ip.contains(":") {
+                    ipv6.append(ip)
+                } else {
+                    ipv4.append(ip)
+                }
+            }
+            guard !ipv4.isEmpty || !ipv6.isEmpty else { return }
+            let record = TailscaleMagicDNSRecord(ipv4: ipv4, ipv6: ipv6)
+
+            if let rawDNSName = node["DNSName"] as? String {
+                let fqdn = rawDNSName.trimmingCharacters(in: CharacterSet(charactersIn: ". \t\n\r")).lowercased()
+                if !fqdn.isEmpty {
+                    hosts[fqdn] = record
+                    if let firstDot = fqdn.firstIndex(of: ".") {
+                        let shortLabel = String(fqdn[..<firstDot])
+                        if !shortLabel.isEmpty && hosts[shortLabel] == nil {
+                            hosts[shortLabel] = record
+                        }
+                    }
+                }
+            }
+        }
+
+        if let selfNode = root["Self"] as? [String: Any] {
+            ingestNode(selfNode)
+        }
+        if let peers = root["Peer"] as? [String: Any] {
+            for value in peers.values {
+                if let peerNode = value as? [String: Any] {
+                    ingestNode(peerNode)
+                }
+            }
+        }
+
+        if suffix.isEmpty && hosts.isEmpty {
+            return nil
+        }
+        return TailscaleMagicDNSSnapshot(suffix: suffix, hosts: hosts)
+    }
+}
+
 public struct ExtensionStatsSnapshot: Codable, Equatable, Sendable {
     public var stats: ExtensionStats
     public var pendingFlows: [PendingFlow]
