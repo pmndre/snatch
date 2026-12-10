@@ -128,6 +128,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
                     self.wgHandle = handle
                     self.activeProfileName = profileName
+                    ExtensionCore.shared.setNativeVPNRunning(true)
                     self.startPathMonitor()
                     self.logger.info("Native WireGuard tunnel '\(profileName, privacy: .public)' started (handle=\(handle), fd=\(tunFD))")
                     completionHandler(nil)
@@ -152,6 +153,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 self.wgHandle = nil
             }
             self.activeProfileName = nil
+            ExtensionCore.shared.setNativeVPNRunning(false)
             completionHandler()
         }
     }
@@ -236,10 +238,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 v4.includedRoutes = included
             }
 
+            // Keep loopback and link-local off the WireGuard tunnel.
+            // Do NOT add Tailscale's 100.64.0.0/10 to excludedRoutes: on macOS,
+            // NEPacketTunnelNetworkSettings.excludedRoutes installs a static route via the
+            // physical gateway (en0), which would clobber Tailscale's own utun routes.
+            // Tailscale's /10 and /32 routes on its utun naturally take precedence over 0.0.0.0/0.
             var excluded: [NEIPv4Route] = [
-                // Keep Tailscale CGNAT & MagicDNS (100.100.100.100) on Tailscale's utun.
-                NEIPv4Route(destinationAddress: "100.64.0.0", subnetMask: "255.192.0.0"),
-                // Keep loopback and link-local off the WireGuard tunnel.
                 NEIPv4Route(destinationAddress: "127.0.0.0", subnetMask: "255.0.0.0"),
                 NEIPv4Route(destinationAddress: "169.254.0.0", subnetMask: "255.255.0.0")
             ]
@@ -270,14 +274,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             }
             v6.includedRoutes = included6
 
-            var excluded6: [NEIPv6Route] = [
-                // Keep Tailscale IPv6 ULA & MagicDNS (fd7a:115c:a1e0::53) on Tailscale's utun.
-                NEIPv6Route(destinationAddress: "fd7a:115c:a1e0::", networkPrefixLength: 48)
-            ]
+            // Do NOT add fd7a:115c:a1e0::/48 to excludedRoutes (would route Tailscale IPv6 to en0).
+            var excluded6: [NEIPv6Route] = []
             for epIP6 in excludedEndpointIPv6s {
                 excluded6.append(NEIPv6Route(destinationAddress: epIP6, networkPrefixLength: 128))
             }
-            v6.excludedRoutes = excluded6
+            if !excluded6.isEmpty {
+                v6.excludedRoutes = excluded6
+            }
             settings.ipv6Settings = v6
         }
 

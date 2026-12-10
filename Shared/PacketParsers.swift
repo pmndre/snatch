@@ -272,6 +272,116 @@ public enum DNSWireParser {
         return Data(response)
     }
 
+    /// Synthesizes an RFC 1035 DNS response (A, AAAA, NODATA, or NXDOMAIN) for a query.
+    /// Used when Tailscale MagicDNS (`100.100.100.100` / `fd7a:115c:a1e0::53`) is unreachable
+    /// from inside the combined NEPacketTunnelProvider + NEDNSProxyProvider process due to
+    /// macOS NECP's anti-routing-loop policy.
+    public static func synthesizeAddressResponse(
+        for query: Data,
+        ipv4s: [String] = [],
+        ipv6s: [String] = [],
+        ttl: UInt32 = 30,
+        rcode: UInt8 = 0
+    ) -> Data? {
+        let bytes = [UInt8](query)
+        guard bytes.count >= 12 else { return nil }
+        let qdcount = (UInt16(bytes[4]) << 8) | UInt16(bytes[5])
+        guard qdcount >= 1 else { return nil }
+
+        guard let (_, afterName) = readDomainName(bytes: bytes, startOffset: 12),
+              afterName + 4 <= bytes.count else {
+            return nil
+        }
+
+        let qtype = (UInt16(bytes[afterName]) << 8) | UInt16(bytes[afterName + 1])
+        let questionEnd = afterName + 4
+
+        var answerRRs: [[UInt8]] = []
+        if rcode == 0 {
+            if qtype == 1 { // A
+                for ip in ipv4s {
+                    var addr = in_addr()
+                    if inet_pton(AF_INET, ip, &addr) == 1 {
+                        var rr: [UInt8] = [
+                            0xC0, 0x0C,             // Name pointer to question at offset 12
+                            0x00, 0x01,             // TYPE = A (1)
+                            0x00, 0x01,             // CLASS = IN (1)
+                            UInt8((ttl >> 24) & 0xFF),
+                            UInt8((ttl >> 16) & 0xFF),
+                            UInt8((ttl >> 8) & 0xFF),
+                            UInt8(ttl & 0xFF),
+                            0x00, 0x04              // RDLENGTH = 4
+                        ]
+                        withUnsafeBytes(of: &addr) { raw in
+                            rr.append(contentsOf: raw.prefix(4))
+                        }
+                        answerRRs.append(rr)
+                    }
+                }
+            } else if qtype == 28 { // AAAA
+                for ip in ipv6s {
+                    var addr = in6_addr()
+                    if inet_pton(AF_INET6, ip, &addr) == 1 {
+                        var rr: [UInt8] = [
+                            0xC0, 0x0C,             // Name pointer to question at offset 12
+                            0x00, 0x1C,             // TYPE = AAAA (28)
+                            0x00, 0x01,             // CLASS = IN (1)
+                            UInt8((ttl >> 24) & 0xFF),
+                            UInt8((ttl >> 16) & 0xFF),
+                            UInt8((ttl >> 8) & 0xFF),
+                            UInt8(ttl & 0xFF),
+                            0x00, 0x10              // RDLENGTH = 16
+                        ]
+                        withUnsafeBytes(of: &addr) { raw in
+                            rr.append(contentsOf: raw.prefix(16))
+                        }
+                        answerRRs.append(rr)
+                    }
+                }
+            }
+        }
+
+        let ancount = UInt16(min(answerRRs.count, Int(UInt16.max)))
+        var response = [UInt8]()
+        response.reserveCapacity(questionEnd + answerRRs.reduce(0) { $0 + $1.count })
+
+        // Transaction ID
+        response.append(bytes[0])
+        response.append(bytes[1])
+
+        // Flags: QR=1, preserve RD, RA=1, RCODE
+        let rdBit = bytes[2] & 0x01
+        response.append(0x80 | rdBit)
+        response.append(0x80 | (rcode & 0x0F))
+
+        // QDCOUNT = 1, ANCOUNT, NSCOUNT = 0, ARCOUNT = 0
+        response.append(contentsOf: [
+            0x00, 0x01,
+            UInt8((ancount >> 8) & 0xFF), UInt8(ancount & 0xFF),
+            0x00, 0x00,
+            0x00, 0x00
+        ])
+
+        // Copy first question verbatim
+        response.append(contentsOf: bytes[12..<questionEnd])
+
+        // Append answer RRs
+        for rr in answerRRs {
+            response.append(contentsOf: rr)
+        }
+        return Data(response)
+    }
+
+    /// True if `host` is a Tailscale MagicDNS resolver address (`100.100.100.100` or `fd7a:115c:a1e0::53`).
+    public static func isTailscaleMagicDNSAddress(_ host: String) -> Bool {
+        let cleaned = host
+            .trimmingCharacters(in: CharacterSet(charactersIn: "[] \t\n\r"))
+            .split(separator: "%", maxSplits: 1)
+            .first
+            .map { String($0).lowercased() } ?? ""
+        return cleaned == "100.100.100.100" || cleaned == "fd7a:115c:a1e0::53"
+    }
+
     /// Reads an RFC 1035 domain name with safe compression pointer resolution.
     private static func readDomainName(bytes: [UInt8], startOffset: Int) -> (String, Int)? {
         var labels: [String] = []

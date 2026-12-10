@@ -1374,4 +1374,87 @@ final class SnatchCoreTests: XCTestCase {
             commandLine: nil
         ))
     }
+
+    func testTailscaleMagicDNSParserAndResponseSynthesizer() throws {
+        let json = """
+        {
+          "MagicDNSSuffix": "tail784ebe.ts.net",
+          "Self": {
+            "DNSName": "ph.tail784ebe.ts.net.",
+            "TailscaleIPs": ["100.103.174.106", "fd7a:115c:a1e0::7701:ae98"]
+          },
+          "Peer": {
+            "nodekey:abc": {
+              "DNSName": "pauls-mac-studio.tail784ebe.ts.net.",
+              "TailscaleIPs": ["100.98.237.46", "fd7a:115c:a1e0::5732:ed2f"]
+            }
+          }
+        }
+        """.data(using: .utf8)!
+
+        let snapshot = try XCTUnwrap(TailscaleMagicDNSParser.parse(statusJSONData: json))
+        XCTAssertEqual(snapshot.suffix, "tail784ebe.ts.net")
+        XCTAssertEqual(snapshot.hosts["pauls-mac-studio.tail784ebe.ts.net"]?.ipv4, ["100.98.237.46"])
+        XCTAssertEqual(snapshot.hosts["pauls-mac-studio"]?.ipv4, ["100.98.237.46"])
+        XCTAssertEqual(snapshot.hosts["ph.tail784ebe.ts.net"]?.ipv4, ["100.103.174.106"])
+
+        XCTAssertTrue(DNSWireParser.isTailscaleMagicDNSAddress("100.100.100.100"))
+        XCTAssertTrue(DNSWireParser.isTailscaleMagicDNSAddress("[fd7a:115c:a1e0::53]"))
+        XCTAssertTrue(DNSWireParser.isTailscaleMagicDNSAddress("fd7a:115c:a1e0::53%utun9"))
+        XCTAssertFalse(DNSWireParser.isTailscaleMagicDNSAddress("9.9.9.9"))
+
+        // Build minimal RFC 1035 A query for pauls-mac-studio.tail784ebe.ts.net
+        func makeQuery(domain: String, qtype: UInt16) -> Data {
+            var pkt: [UInt8] = [
+                0x12, 0x34, // TxID
+                0x01, 0x00, // RD=1
+                0x00, 0x01, // QDCOUNT=1
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+            ]
+            for label in domain.split(separator: ".") {
+                pkt.append(UInt8(label.utf8.count))
+                pkt.append(contentsOf: label.utf8)
+            }
+            pkt.append(0x00)
+            pkt.append(UInt8((qtype >> 8) & 0xFF))
+            pkt.append(UInt8(qtype & 0xFF))
+            pkt.append(contentsOf: [0x00, 0x01]) // IN
+            return Data(pkt)
+        }
+
+        let aQuery = makeQuery(domain: "pauls-mac-studio.tail784ebe.ts.net", qtype: 1)
+        let aResp = try XCTUnwrap(DNSWireParser.synthesizeAddressResponse(
+            for: aQuery,
+            ipv4s: ["100.98.237.46"],
+            ttl: 30,
+            rcode: 0
+        ))
+        let parsedA = DNSWireParser.parseAnswerIPs(from: aResp)
+        XCTAssertEqual(parsedA.count, 1)
+        XCTAssertEqual(parsedA[0].domain, "pauls-mac-studio.tail784ebe.ts.net")
+        XCTAssertEqual(parsedA[0].ip, "100.98.237.46")
+        XCTAssertEqual(parsedA[0].ttl, 30)
+
+        let aaaaQuery = makeQuery(domain: "pauls-mac-studio.tail784ebe.ts.net", qtype: 28)
+        let aaaaResp = try XCTUnwrap(DNSWireParser.synthesizeAddressResponse(
+            for: aaaaQuery,
+            ipv6s: ["fd7a:115c:a1e0::5732:ed2f"],
+            ttl: 30,
+            rcode: 0
+        ))
+        let parsedAAAA = DNSWireParser.parseAnswerIPs(from: aaaaResp)
+        XCTAssertEqual(parsedAAAA.count, 1)
+        XCTAssertEqual(parsedAAAA[0].ip, "fd7a:115c:a1e0::5732:ed2f")
+
+        // HTTPS (type 65) query gets instant NOERROR with 0 answers (NODATA)
+        let httpsQuery = makeQuery(domain: "pauls-mac-studio.tail784ebe.ts.net", qtype: 65)
+        let httpsResp = try XCTUnwrap(DNSWireParser.synthesizeAddressResponse(
+            for: httpsQuery,
+            ipv4s: ["100.98.237.46"],
+            ttl: 30,
+            rcode: 0
+        ))
+        XCTAssertEqual(httpsResp[3] & 0x0F, 0) // NOERROR
+        XCTAssertEqual(httpsResp[7], 0)        // ANCOUNT = 0
+    }
 }

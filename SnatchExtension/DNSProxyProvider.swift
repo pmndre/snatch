@@ -296,7 +296,42 @@ final class DNSProxyProvider: NEDNSProxyProvider {
         if !dnsConfig.enabled
             || dnsConfig.upstreamMode == .system
             || (question != nil && RuleEngine.isLocalBypassDomain(question!.domain, bypassSuffixes: dnsConfig.bypassLocalDomains)) {
+            let isTailscaleResolver = Self.isTailscaleMagicDNSEndpoint(originalEndpoint)
+
+            // When native WireGuard (PacketTunnelProvider) is active in this same System Extension
+            // process, macOS NECP denies NWConnection access to Tailscale's utun (100.100.100.100 /
+            // fd7a:115c:a1e0::53). Answer Tailscale MagicDNS directly from the synced peer map
+            // in <0.1ms without hitting NECP denial.
+            if isTailscaleResolver && ExtensionCore.shared.isNativeVPNRunning,
+               let synth = ExtensionCore.shared.synthesizeTailscaleMagicDNS(for: queryData) {
+                self.finishQuery(
+                    domain: domain,
+                    qtype: qtype,
+                    process: process,
+                    action: "local_passthrough",
+                    upstream: synth.upstream,
+                    start: start,
+                    responseData: synth.response,
+                    completion: completion
+                )
+                return
+            }
+
             forwardPlainUDP(queryData, to: originalEndpoint) { responseData in
+                if responseData == nil && isTailscaleResolver,
+                   let synth = ExtensionCore.shared.synthesizeTailscaleMagicDNS(for: queryData) {
+                    self.finishQuery(
+                        domain: domain,
+                        qtype: qtype,
+                        process: process,
+                        action: "local_passthrough",
+                        upstream: synth.upstream,
+                        start: start,
+                        responseData: synth.response,
+                        completion: completion
+                    )
+                    return
+                }
                 self.finishQuery(
                     domain: domain,
                     qtype: qtype,
@@ -512,6 +547,22 @@ final class DNSProxyProvider: NEDNSProxyProvider {
         connection.start(queue: workQueue)
     }
 
+    private static func isTailscaleMagicDNSEndpoint(_ endpoint: Network.NWEndpoint) -> Bool {
+        if case let .hostPort(host, _) = endpoint {
+            switch host {
+            case .ipv4(let addr):
+                return DNSWireParser.isTailscaleMagicDNSAddress(addr.debugDescription)
+            case .ipv6(let addr):
+                return DNSWireParser.isTailscaleMagicDNSAddress(addr.debugDescription)
+            case .name(let name, _):
+                return DNSWireParser.isTailscaleMagicDNSAddress(name)
+            @unknown default:
+                return false
+            }
+        }
+        return false
+    }
+
     private func forwardPlainUDP(
         _ queryData: Data,
         to endpoint: Network.NWEndpoint,
@@ -552,6 +603,11 @@ final class DNSProxyProvider: NEDNSProxyProvider {
                         finishOnce(data)
                     }
                 })
+            case .waiting:
+                // Fail fast when macOS NECP policy denies the utun path instead of stalling 4s.
+                if connection.currentPath?.status == .unsatisfied {
+                    finishOnce(nil)
+                }
             case .failed, .cancelled:
                 finishOnce(nil)
             default:
