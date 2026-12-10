@@ -250,6 +250,38 @@ public final class WireGuardManager: ObservableObject {
         ]
     }
 
+    public func removeAllProfiles() throws {
+        stateLock.lock()
+        let wasConnected = cachedActive != nil
+        stateLock.unlock()
+
+        if wasConnected && enableSystemTunnel {
+            _ = try? setEnabledSync(enabled: false, profile: nil)
+        }
+
+        let fm = FileManager.default
+        if let entries = try? fm.contentsOfDirectory(at: profilesDirectory, includingPropertiesForKeys: nil) {
+            for url in entries where url.pathExtension.lowercased() == "conf" {
+                try? fm.removeItem(at: url)
+            }
+        }
+
+        stateLock.lock()
+        cachedProfiles = []
+        cachedSelected = nil
+        cachedActive = nil
+        cachedError = nil
+        stateLock.unlock()
+
+        DispatchQueue.main.async {
+            self.profiles = []
+            self.selectedProfile = nil
+            self.activeProfile = nil
+            self.isConnected = false
+            self.lastError = nil
+        }
+    }
+
     // MARK: - Refresh & Status
 
     public func refresh() {
