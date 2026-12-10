@@ -111,7 +111,7 @@ python3 /Applications/Snatch.app/Contents/Resources/patch-mullvad-wg.py ~/Downlo
 ```
 
 3. **Why the helper matters:**
-   - **Strips `DNS =`** so Snatch's Encrypted DNS (DoH/DoT) tunnels public DNS over WireGuard while Snatch automatically passes through `*.ts.net` and Tailscale MagicDNS (`100.100.100.100` / `fd7a:115c:a1e0::53`).
+   - **Strips `DNS =`** so Snatch's Encrypted DNS (DoH/DoT) tunnels public DNS over WireGuard while Snatch automatically passes `*.ts.net` and single-label hostnames through to Tailscale MagicDNS (`100.100.100.100`).
    - **Keeps `AllowedIPs = 0.0.0.0/0, ::/0` and adds `PersistentKeepalive = 25`** so full-tunnel traffic goes through WireGuard while Tailscale (`100.64.0.0/10`) and LAN routes stay direct.
    - **Adds macOS `-ifscope` physical-interface route hooks (`PostUp`/`PreDown`)** so `wg-quick`'s `0/1` & `128.0/1` split-default routes don't break `IP_BOUND_IF` sockets used by Tailscale's `IPNExtension`. Snatch's own menu bar VPN toggle also applies this `-ifscope` fix automatically for all profiles.
 4. **Never add passwordless `sudoers` rules for `wg-quick`** (configs can execute root `PreUp`/`PostUp` commands). Toggle VPN from Snatch's menu bar UI (Touch ID / admin password).

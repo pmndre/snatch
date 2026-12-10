@@ -6,28 +6,104 @@ import os.log
 final class DNSProxyProvider: NEDNSProxyProvider {
     private let logger = Logger(subsystem: SharedConstants.extensionBundleID, category: "dns")
     private let workQueue = DispatchQueue(label: "dev.drcmda.snatch.dns.work", attributes: .concurrent)
+    private let pathQueue = DispatchQueue(label: "dev.drcmda.snatch.dns.path")
     /// Bounds concurrent upstream queries (tasks + NWConnections) so a query
     /// flood cannot exhaust extension resources. Released in finishQuery.
     private let upstreamLimiter = UpstreamQueryLimiter(limit: SharedConstants.maxConcurrentUpstreamDNS)
-    private lazy var dohSession: URLSession = {
+
+    private let sessionLock = NSLock()
+    private var _dohSession: URLSession?
+    private var lastSessionResetAt: CFAbsoluteTime = 0
+    private var pathMonitor: NWPathMonitor?
+    private var lastInterfaceSignature: String?
+
+    private static func makeDoHSession() -> URLSession {
         let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 5.0
-        cfg.timeoutIntervalForResource = 6.0
+        cfg.timeoutIntervalForRequest = 3.0
+        cfg.timeoutIntervalForResource = 4.0
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         cfg.httpMaximumConnectionsPerHost = 16
         return URLSession(configuration: cfg)
-    }()
+    }
+
+    private func currentDoHSession() -> URLSession {
+        sessionLock.lock()
+        defer { sessionLock.unlock() }
+        if let existing = _dohSession {
+            return existing
+        }
+        let created = Self.makeDoHSession()
+        _dohSession = created
+        return created
+    }
+
+    /// Drops pooled HTTP/2 keep-alive connections (e.g. after WireGuard utun up/down)
+    /// so DoH immediately re-dials over the active route instead of hanging on sockets
+    /// bound to the previous interface.
+    private func resetDoHSession(minInterval: TimeInterval = 0) -> URLSession {
+        sessionLock.lock()
+        let now = CFAbsoluteTimeGetCurrent()
+        if minInterval > 0, let existing = _dohSession, (now - lastSessionResetAt) < minInterval {
+            sessionLock.unlock()
+            return existing
+        }
+        let old = _dohSession
+        let fresh = Self.makeDoHSession()
+        _dohSession = fresh
+        lastSessionResetAt = now
+        sessionLock.unlock()
+        old?.invalidateAndCancel()
+        return fresh
+    }
 
     override func startProxy(options: [String: Any]? = nil, completionHandler: @escaping (Error?) -> Void) {
         logger.info("Snatch DNSProxyProvider started")
+        startPathMonitor()
         ExtensionCore.shared.setDNSProxyRunning(true)
         completionHandler(nil)
     }
 
     override func stopProxy(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
         logger.info("Snatch DNSProxyProvider stopping (reason=\(reason.rawValue))")
+        stopPathMonitor()
+        sessionLock.lock()
+        let old = _dohSession
+        _dohSession = nil
+        sessionLock.unlock()
+        old?.invalidateAndCancel()
         ExtensionCore.shared.setDNSProxyRunning(false)
         completionHandler()
+    }
+
+    private func startPathMonitor() {
+        stopPathMonitor()
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            guard let self else { return }
+            let sig = path.availableInterfaces.map { "\($0.name):\($0.index)" }.sorted().joined(separator: ",")
+                + "|status=\(path.status)"
+            self.sessionLock.lock()
+            let previous = self.lastInterfaceSignature
+            self.lastInterfaceSignature = sig
+            self.sessionLock.unlock()
+            if let previous, previous != sig {
+                self.logger.info("Network path changed; resetting DoH session pool")
+                _ = self.resetDoHSession()
+            }
+        }
+        sessionLock.lock()
+        pathMonitor = monitor
+        sessionLock.unlock()
+        monitor.start(queue: pathQueue)
+    }
+
+    private func stopPathMonitor() {
+        sessionLock.lock()
+        let monitor = pathMonitor
+        pathMonitor = nil
+        lastInterfaceSignature = nil
+        sessionLock.unlock()
+        monitor?.cancel()
     }
 
     override func handleNewFlow(_ flow: NEAppProxyFlow) -> Bool {
@@ -212,12 +288,13 @@ final class DNSProxyProvider: NEDNSProxyProvider {
             return
         }
 
-        // 2. Local / LAN / Tailscale MagicDNS / split-DNS passthrough or system mode
-        let targetResolverIP = Self.endpointHostString(originalEndpoint)
-        let isLocalOrTailscaleResolver = targetResolverIP.map { RuleEngine.isLocalOrTailscaleDNSResolverIP($0) } ?? false
+        // 2. Local / LAN / Tailscale MagicDNS (*.ts.net, single-label) passthrough or system mode.
+        // Note: Do NOT bypass by destination resolver IP (e.g. 100.100.100.100): when Tailscale
+        // DNS is enabled, macOS sends ALL queries (including public domains) to 100.100.100.100.
+        // Passing public domains to Tailscale IPNExtension both leaks DNS outside WireGuard and
+        // fails if IPNExtension's en0-bound upstream socket is unreachable.
         if !dnsConfig.enabled
             || dnsConfig.upstreamMode == .system
-            || isLocalOrTailscaleResolver
             || (question != nil && RuleEngine.isLocalBypassDomain(question!.domain, bypassSuffixes: dnsConfig.bypassLocalDomains)) {
             forwardPlainUDP(queryData, to: originalEndpoint) { responseData in
                 self.finishQuery(
@@ -321,7 +398,13 @@ final class DNSProxyProvider: NEDNSProxyProvider {
 
     // MARK: - Transports
 
-    private func forwardDoH(_ queryData: Data, urlString: String, completion: @escaping (Data?) -> Void) {
+    private func forwardDoH(
+        _ queryData: Data,
+        urlString: String,
+        allowRetry: Bool = true,
+        sessionOverride: URLSession? = nil,
+        completion: @escaping (Data?) -> Void
+    ) {
         guard let url = URL(string: urlString) else {
             completion(nil)
             return
@@ -332,8 +415,14 @@ final class DNSProxyProvider: NEDNSProxyProvider {
         request.setValue("application/dns-message", forHTTPHeaderField: "Accept")
         request.httpBody = queryData
 
-        let task = dohSession.dataTask(with: request) { data, response, error in
+        let session = sessionOverride ?? currentDoHSession()
+        let task = session.dataTask(with: request) { [weak self] data, response, error in
             if error != nil {
+                if allowRetry, let self {
+                    let fresh = self.resetDoHSession(minInterval: 1.5)
+                    self.forwardDoH(queryData, urlString: urlString, allowRetry: false, sessionOverride: fresh, completion: completion)
+                    return
+                }
                 completion(nil)
                 return
             }
@@ -470,23 +559,5 @@ final class DNSProxyProvider: NEDNSProxyProvider {
             }
         }
         connection.start(queue: workQueue)
-    }
-
-    private static func endpointHostString(_ endpoint: Network.NWEndpoint) -> String? {
-        guard case .hostPort(let host, _) = endpoint else { return nil }
-        switch host {
-        case .ipv4(let addr):
-            return "\(addr)"
-        case .ipv6(let addr):
-            let s = "\(addr)"
-            if let pct = s.firstIndex(of: "%") {
-                return String(s[..<pct])
-            }
-            return s
-        case .name(let name, _):
-            return name
-        @unknown default:
-            return nil
-        }
     }
 }

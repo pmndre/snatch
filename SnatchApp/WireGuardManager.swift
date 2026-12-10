@@ -359,6 +359,35 @@ final class WireGuardManager: ObservableObject {
         }
     }
 
+    /// Non-privileged check: returns true when the physical default IPv4 interface
+    /// currently lacks an `-ifscope` route (e.g. after `wg-quick up` on an older
+    /// `.conf` without the `PostUp` hook).
+    static func needsTailscaleIfscopeRoute() -> Bool {
+        let (code, output) = runProcess(
+            executable: "/sbin/route",
+            arguments: ["-n", "get", "-inet", "default"],
+            environment: ["PATH": Self.safePathEnv]
+        )
+        guard code == 0 else { return false }
+        var iface: String?
+        for rawLine in output.split(separator: "\n") {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("interface:") {
+                iface = trimmed.dropFirst("interface:".count).trimmingCharacters(in: .whitespaces)
+                break
+            }
+        }
+        guard let iface, !iface.isEmpty, !iface.hasPrefix("utun"), !iface.hasPrefix("lo") else {
+            return false
+        }
+        let (probeCode, _) = runProcess(
+            executable: "/sbin/route",
+            arguments: ["-n", "get", "-ifscope", iface, "1.1.1.1"],
+            environment: ["PATH": Self.safePathEnv]
+        )
+        return probeCode != 0
+    }
+
     /// Best-effort non-interactive helper used only after `sudo -n wg-quick` succeeds.
     /// Configs prepared with `patch-mullvad-wg.py` already run this in `PostUp`/`PreDown`.
     private static func bestEffortIfscopeRouteNonInteractive(action: String) {
@@ -384,7 +413,20 @@ final class WireGuardManager: ObservableObject {
             environment: ["PATH": Self.safePathEnv]
         )
         if code == 0 {
-            Self.bestEffortIfscopeRouteNonInteractive(action: action)
+            if action == "up" {
+                if Self.needsTailscaleIfscopeRoute() {
+                    Self.bestEffortIfscopeRouteNonInteractive(action: "up")
+                    if Self.needsTailscaleIfscopeRoute(), interactive {
+                        // Older .conf without PostUp + sudoers limited to wg-quick:
+                        // prompt once to install the -ifscope route so Tailscale stays reachable.
+                        let routeFix = Self.tailscaleIfscopeRouteCommand(action: "up")
+                        let script = "do shell script \"\(routeFix)\" with administrator privileges"
+                        _ = Self.runProcess(executable: "/usr/bin/osascript", arguments: ["-e", script], environment: nil)
+                    }
+                }
+            } else {
+                Self.bestEffortIfscopeRouteNonInteractive(action: "down")
+            }
             return
         }
 
