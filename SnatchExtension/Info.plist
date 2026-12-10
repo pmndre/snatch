@@ -15,13 +15,13 @@
 	<key>CFBundlePackageType</key>
 	<string>SYSX</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.4.5</string>
+	<string>0.5.0</string>
 	<key>CFBundleVersion</key>
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>$(MACOSX_DEPLOYMENT_TARGET)</string>
 	<key>NSSystemExtensionUsageDescription</key>
-	<string>Snatch Network Extension filters outbound application connections and encrypts DNS traffic.</string>
+	<string>Snatch Network Extension filters outbound application connections, encrypts DNS traffic, and runs the built-in WireGuard VPN tunnel.</string>
 	<key>NetworkExtension</key>
 	<dict>
 		<key>NEMachServiceName</key>
@@ -32,6 +32,8 @@
 			<string>$(PRODUCT_MODULE_NAME).FilterDataProvider</string>
 			<key>com.apple.networkextension.dns-proxy</key>
 			<string>$(PRODUCT_MODULE_NAME).DNSProxyProvider</string>
+			<key>com.apple.networkextension.packet-tunnel</key>
+			<string>$(PRODUCT_MODULE_NAME).PacketTunnelProvider</string>
 		</dict>
 	</dict>
 </dict>

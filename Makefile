@@ -10,6 +10,7 @@ generate:
 	xcodegen generate
 
 build: generate
+	./scripts/build-wireguard-go.sh
 	xcodebuild -project Snatch.xcodeproj -scheme $(SCHEME) -configuration $(CONFIGURATION) -derivedDataPath $(DERIVED) -allowProvisioningUpdates -allowProvisioningDeviceRegistration build
 
 test: generate

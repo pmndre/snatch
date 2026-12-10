@@ -43,9 +43,9 @@ It also blocks ads, trackers, and malware right at lookup time with `O(labels)` 
 
 Because the DNS proxy runs in the same System Extension process as the firewall, they share an in-memory IP→domain cache directly.
 
-### Optional WireGuard VPN
+### Built-In Native WireGuard VPN
 
-Drop standard `wg-quick` `.conf` files from Mullvad, IVPN, ProtonVPN, or a self-hosted server into a WireGuard folder and Snatch detects them automatically. Turn the VPN on or off, or switch profiles, from the menu bar or via the `snatch_set_vpn` MCP tool. **Auto-Connect VPN on Launch** and **Launch at Login** (`SMAppService`) are optional, and Snatch never reads your private keys.
+Import any standard WireGuard `.conf` file or provider `.zip` archive (Mullvad, IVPN, ProtonVPN, or self-hosted) directly in Snatch's menu bar (**WireGuard VPN → Import…**) or via the `snatch_import_vpn_config` MCP tool. Snatch runs an embedded `wireguard-go` `NEPacketTunnelProvider` inside its macOS System Extension — zero Homebrew, zero `wg-quick`, zero `sudo`, and zero Touch ID prompts on toggle. **Auto-Connect VPN on Launch** and **Launch at Login** (`SMAppService`) are optional.
 
 ### Built to stay out of your way
 
@@ -97,17 +97,13 @@ make release
 2. For security, the agent doesn't read `~/.config/snatch/token` directly. It gives you a `pbcopy < ~/.config/snatch/token` command to run, then opens Pine's native secret dialogs (`add_mcp_server` and `add_source`) so you can paste the token (`⌘V`) yourself.
 3. **Other MCP clients:** For Claude Desktop, Cursor, Claude Code, Codex, or other MCP clients, open **More → Copy MCP Config** in the menu bar to copy a ready-to-paste `mcpServers` JSON snippet using the bundled stdio bridge (`/Applications/Snatch.app/Contents/Resources/snatch-mcp-stdio.py`). The bridge reads `~/.config/snatch/token` automatically, so you don't need to put the token in your config file. Streamable HTTP clients can connect directly to `http://127.0.0.1:47717/mcp` with `Authorization: Bearer <token>`.
 
-## Optional: WireGuard VPN + Tailscale
+## Built-In WireGuard VPN + Tailscale
 
-Snatch checks `/opt/homebrew/etc/wireguard/`, `/usr/local/etc/wireguard/`, and `/etc/wireguard/` for standard `wg-quick` `.conf` files (Mullvad, IVPN, ProtonVPN, or self-hosted). If there aren't any configs, the VPN menu stays hidden.
+Snatch includes a native WireGuard VPN (`NEPacketTunnelProvider` powered by embedded `wireguard-go`) inside its System Extension:
 
-- **No private key access:** Snatch never opens or reads `.conf` files. It only checks filenames and active interface markers in `/var/run/wireguard/`.
-- **Works alongside Tailscale:** Many standalone VPN apps install `pf` firewall rules that break Tailscale's `100.64.0.0/10` network and MagicDNS. Using `wireguard-tools` (`brew install wireguard-tools`) with a standard `.conf` avoids that conflict. `wg-quick` sends normal internet traffic through WireGuard, while macOS keeps Tailscale and local LAN traffic direct via longest-prefix routing. Snatch sends public DNS over DoH through WireGuard and leaves Tailscale MagicDNS alone.
-- **Mullvad helper script:** To prepare a Mullvad config for Tailscale coexistence, run:
-  ```bash
-  python3 scripts/patch-mullvad-wg.py ~/Downloads/ch-zrh-wg-001.conf /opt/homebrew/etc/wireguard/mullvad-zrh.conf
-  ```
-- **Password prompts are deliberate:** Toggling the VPN from the menu bar prompts for Touch ID or your admin password each time. Don't grant passwordless sudo for `wg-quick` (such as a `/etc/sudoers.d/` rule allowing `wg-quick up *`). WireGuard config files can contain `PreUp`/`PostUp` hooks that run as root, and Homebrew's WireGuard config directory is user-writable, so any local process could drop a config file and escalate to root. Because of that, the MCP `snatch_set_vpn` tool fails closed (`sudoNotConfigured`) and agents can't toggle the VPN without your interactive approval in the menu bar. If you previously added `/etc/sudoers.d/snatch-wireguard`, remove it.
+- **One-click `.conf` / `.zip` import:** Click **Import…** in the menu bar (or ask your Pine agent to call `snatch_import_vpn_config(path: "~/Downloads/mullvad.zip", activate: true)`). Snatch validates the config, strips `DNS =` and all shell hooks (`PreUp`/`PostUp`/`PreDown`/`PostDown`), and stores the sanitized profile in `~/.config/snatch/vpn/` with mode `0600`. Private keys are never logged, never returned over MCP, and never written to `/Library/Preferences`.
+- **Zero external tools or `sudo`:** No Homebrew, no `wg-quick`, and no Touch ID/admin prompts on toggle (only macOS's one-time "Allow Snatch to add VPN configurations" dialog on first connect).
+- **Works natively alongside Tailscale:** Uses macOS `NEPacketTunnelNetworkSettings` with `excludeLocalNetworks = true` plus explicit exclusions for Tailscale (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`) and peer endpoints. Normal internet traffic goes through WireGuard, Tailscale and LAN stay direct, and Snatch Encrypted DNS (DoH/DoT) encrypts public DNS while passing `*.ts.net` through to Tailscale MagicDNS.
 
 ## Importing Little Snitch 6 Rules
 
@@ -127,7 +123,7 @@ You can import existing Little Snitch 6 rules, including `via` CLI rules, person
 - **Kernel-verified XPC:** The System Extension uses `NSXPCConnection.setCodeSigningRequirement`, so macOS only lets the signed `Snatch.app` binary connect.
 - **Localhost-only API:** The HTTP/MCP/SSE server binds only to `127.0.0.1` and requires a random 256-bit bearer token stored with `0600` permissions.
 
-## MCP Tools Reference (16 Tools)
+## MCP Tools Reference (18 Tools)
 
 Every tool includes MCP `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`) for Pine's `approve: "tainted"` policy.
 
@@ -148,36 +144,40 @@ Every tool includes MCP `annotations` (`readOnlyHint`, `destructiveHint`, `idemp
 | `snatch_set_dns_upstream` | Write | Switch encrypted DNS upstream (`doh`, `dot`, or `system`) |
 | `snatch_set_mode` | Write | Switch firewall mode (`smart_guard`, `ask_user`, `ask_pine`, `silent_deny`; bypass modes are UI-only) |
 | `snatch_reload_rules` | Write | Hot-reload `config.json` and `rules.json` from `~/.config/snatch/` |
-| `snatch_set_vpn` | Write | Connect, disconnect, or switch a detected WireGuard VPN profile (`{enabled, profile?}`) |
+| `snatch_import_vpn_config` | Write | Import a WireGuard `.conf` or provider `.zip` into `~/.config/snatch/vpn/` (strips DNS & scripts; optional `activate`) |
+| `snatch_remove_vpn_config` | Write | Remove an imported WireGuard VPN profile |
+| `snatch_set_vpn` | Write | Connect, disconnect, or switch Snatch's native WireGuard VPN (`{enabled, profile?}`) |
 
 ## Architecture
 
-Snatch has two parts: the menu bar app (`Snatch.app`) and a single macOS Network System Extension that runs both the firewall (`NEFilterDataProvider`) and encrypted DNS (`NEDNSProxyProvider`). They talk over a kernel-verified Mach XPC connection.
+Snatch has two parts: the menu bar app (`Snatch.app`) and a single macOS Network System Extension that runs the firewall (`NEFilterDataProvider`), encrypted DNS (`NEDNSProxyProvider`), and native WireGuard VPN (`NEPacketTunnelProvider` with embedded `wireguard-go`). They talk over a kernel-verified Mach XPC connection.
 
 ```text
 ┌──────────────────────────────────────────────────────────────────────────┐
 │  Snatch.app (Menu Bar Host + Local Control Plane)                        │
 │  ├─ MenuBarView + SystemExtensionManager + WireGuardManager              │
-│  ├─ RuleStore (~/.config/snatch/{config.json,rules.json,token})          │
+│  ├─ RuleStore (~/.config/snatch/{config.json,rules.json,token,vpn/})     │
 │  └─ LocalHTTPServer (127.0.0.1:47717, Bearer auth)                       │
-│     ├─ POST /mcp     (16 MCP tools, readOnlyHint annotations)            │
+│     ├─ POST /mcp     (18 MCP tools, readOnlyHint annotations)            │
 │     ├─ GET  /events  (SSE: pending_batch, audit_digest, flow_resolved,   │
 │     │                      dns_blocked, mode_changed, vpn_changed)       │
 │     └─ GET  /health                                                      │
 └──────────────────────────────▲───────────────────────────────────────────┘
-                               │ Mach XPC (kernel-verified code signature)
+                               │ Mach XPC + NETunnelProviderSession
 ┌──────────────────────────────▼───────────────────────────────────────────┐
 │  dev.drcmda.snatch.network.systemextension (Single NE Process)           │
-│  ├─ FilterDataProvider  (NEFilterDataProvider — SNI/Host peek + pause)   │
-│  ├─ DNSProxyProvider    (NEDNSProxyProvider — DoH/DoT + blocklist)       │
-│  └─ ExtensionCore       (shared IP→domain cache, rule engine, queues)    │
+│  ├─ FilterDataProvider   (NEFilterDataProvider — SNI/Host peek + pause)  │
+│  ├─ DNSProxyProvider     (NEDNSProxyProvider — DoH/DoT + blocklist)      │
+│  ├─ PacketTunnelProvider (NEPacketTunnelProvider — embedded wireguard-go)│
+│  └─ ExtensionCore        (shared IP→domain cache, rule engine, queues)   │
 └──────────────────────────────────────────────────────────────────────────┘
 ```
 
 ### Repository Layout
 
 - `SnatchApp/`: The SwiftUI menu bar app (`SystemExtensionManager`, `WireGuardManager`, `RuleStore`, `LocalHTTPServer`, `MCPHandler`, `ExtensionClient`).
-- `SnatchExtension/`: The Network System Extension running `FilterDataProvider`, `DNSProxyProvider`, and `ExtensionCore`.
-- `Shared/`: Pure Swift models, the specificity-ranked `RuleEngine`, TLS/HTTP/DNS `PacketParsers`, `ProcessInspector` (`SecCode`, `libproc`, `KERN_PROCARGS2`), and the XPC protocol.
-- `scripts/`: `snatch-mcp-stdio.py` (bundled stdio MCP bridge), `import-littlesnitch.py` (Little Snitch 6 importer), and `patch-mullvad-wg.py` (Tailscale-compatible `wg-quick` config helper).
-- `Tests/`: The `SnatchCoreTests` unit test suite covering rule specificity, TLS SNI / HTTP Host / DNS parsing, Smart Guard classification, Pine anti-deadlock rules, and MCP guardrails.
+- `SnatchExtension/`: The Network System Extension running `FilterDataProvider`, `DNSProxyProvider`, `PacketTunnelProvider`, and `ExtensionCore`.
+- `WireGuardGo/`: Embedded universal (`arm64` + `x86_64`) `wireguard-go` static library & C bridge.
+- `Shared/`: Pure Swift models, `WireGuardConfig` parser/importer, the specificity-ranked `RuleEngine`, TLS/HTTP/DNS `PacketParsers`, `ProcessInspector` (`SecCode`, `libproc`, `KERN_PROCARGS2`), and the XPC protocol.
+- `scripts/`: `build-wireguard-go.sh`, `snatch-mcp-stdio.py` (bundled stdio MCP bridge), `import-littlesnitch.py` (Little Snitch 6 importer), and `patch-mullvad-wg.py` (legacy `wg-quick` helper).
+- `Tests/`: The `SnatchCoreTests` unit test suite covering rule specificity, TLS SNI / HTTP Host / DNS parsing, WireGuard `.conf`/`.zip` parsing & redaction, Smart Guard classification, Pine anti-deadlock rules, and MCP guardrails.

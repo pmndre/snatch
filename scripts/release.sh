@@ -17,6 +17,9 @@ echo "==> Preparing release for Snatch v${VERSION} (universal arm64 + x86_64)"
 rm -rf "$BUILD_DIR"
 mkdir -p "$BUILD_DIR" "$DIST_DIR"
 
+echo "==> Building embedded wireguard-go static library (universal arm64 + x86_64)"
+./scripts/build-wireguard-go.sh
+
 echo "==> Generating Xcode project & running unit tests"
 xcodegen generate
 xcodebuild -project Snatch.xcodeproj -scheme SnatchCoreTests -derivedDataPath build/DerivedData test

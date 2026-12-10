@@ -65,10 +65,10 @@ Have the `snatch` agent call `set_notifications` with `enabled: false` so Pine s
 
 - **Don't confuse this with event sources:** `set_notifications` only mutes the agent's own Pine **system notifications**. Keep the `snatch_alerts` event source subscribed so Snatch still wakes the agent on suspicious traffic.
 
-## 5. Available Snatch MCP Tools (16 tools)
+## 5. Available Snatch MCP Tools (18 tools)
 
 - **Read-only (`readOnlyHint: true`):** `snatch_status` (includes `vpn` and `dns_subscriptions` status), `snatch_list_pending`, `snatch_list_rules`, `snatch_recent_connections`, `snatch_recent_dns`, `snatch_inspect_process`.
-- **Mutating (`readOnlyHint: false`):** `snatch_decide_batch`, `snatch_decide_flow`, `snatch_add_rule`, `snatch_remove_rule`, `snatch_dns_block` (unblocking also allowlists over subscribed lists), `snatch_dns_subscriptions` (`list` | `enable` | `disable` | `add` | `remove` | `refresh`), `snatch_set_dns_upstream`, `snatch_set_mode` (`smart_guard` | `ask_pine` | `silent_deny`; bypass modes `silent_allow` and `allow_all` are UI-only), `snatch_reload_rules`, `snatch_set_vpn` (`{enabled, profile?}` for toggling discovered WireGuard VPN profiles).
+- **Mutating (`readOnlyHint: false`):** `snatch_decide_batch`, `snatch_decide_flow`, `snatch_add_rule`, `snatch_remove_rule`, `snatch_dns_block` (unblocking also allowlists over subscribed lists), `snatch_dns_subscriptions` (`list` | `enable` | `disable` | `add` | `remove` | `refresh`), `snatch_set_dns_upstream`, `snatch_set_mode` (`smart_guard` | `ask_pine` | `silent_deny`; bypass modes `silent_allow` and `allow_all` are UI-only), `snatch_reload_rules`, `snatch_import_vpn_config` (`.conf` or `.zip` importer), `snatch_remove_vpn_config`, `snatch_set_vpn` (`{enabled, profile?}` for toggling Snatch's native WireGuard VPN).
 
 ## 6. `AGENTS.md` for the `snatch` Agent
 
@@ -99,22 +99,19 @@ Review `new_activity` silently: block obvious telemetry/tracker domains via `sna
 - Prefer `signing_id` + `team_id` and scoped domains over broad allow rules.
 ```
 
-## 7. WireGuard VPN + Tailscale Setup
+## 7. Built-In Native WireGuard VPN + Tailscale Setup
+
+Snatch ships with a built-in native WireGuard VPN (`NEPacketTunnelProvider` + embedded `wireguard-go`) inside its System Extension — **zero Homebrew, zero `wg-quick`, zero `sudo`, and zero Touch ID prompts on toggle.**
 
 When configuring WireGuard (e.g. Mullvad) alongside Snatch and Tailscale:
 
-1. Install `wireguard-tools`: `brew install wireguard-tools`.
-2. **Never read, open, or print any WireGuard `.conf` or private key.** Prepare the downloaded `.conf` or `.zip` with Snatch's bundled helper script (writes mode `0600` into `/opt/homebrew/etc/wireguard/`):
-
-```bash
-python3 /Applications/Snatch.app/Contents/Resources/patch-mullvad-wg.py ~/Downloads/<mullvad-config>.conf /opt/homebrew/etc/wireguard/<profile>.conf
-```
-
-3. **Why the helper matters:**
-   - **Strips `DNS =`** so Snatch's Encrypted DNS (DoH/DoT) tunnels public DNS over WireGuard while Snatch automatically passes `*.ts.net` and single-label hostnames through to Tailscale MagicDNS (`100.100.100.100`).
-   - **Keeps `AllowedIPs = 0.0.0.0/0, ::/0` and adds `PersistentKeepalive = 25`** so full-tunnel traffic goes through WireGuard while Tailscale (`100.64.0.0/10`) and LAN routes stay direct.
-   - **Adds macOS `-ifscope` physical-interface route hooks (`PostUp`/`PreDown`)** so `wg-quick`'s `0/1` & `128.0/1` split-default routes don't break `IP_BOUND_IF` sockets used by Tailscale's `IPNExtension`. Snatch's own menu bar VPN toggle also applies this `-ifscope` fix automatically for all profiles.
-4. **Never add passwordless `sudoers` rules for `wg-quick`** (configs can execute root `PreUp`/`PostUp` commands). Toggle VPN from Snatch's menu bar UI (Touch ID / admin password).
+1. **Never read, open, or print any WireGuard `.conf` or private key.**
+2. Pass the downloaded `.conf` or `.zip` path directly to `snatch_import_vpn_config`:
+   - `snatch_import_vpn_config(path: "~/Downloads/<mullvad-config>.zip", entry: "<optional relay>", activate: true)`
+3. **What Snatch does automatically:**
+   - Parses and validates the `.conf` or `.zip` archive, strips `DNS =` and all shell hooks (`PreUp`/`PostUp`/`PreDown`/`PostDown`), and stores the sanitized profile in `~/.config/snatch/vpn/` with mode `0600`.
+   - Excludes LAN (`excludeLocalNetworks = true`), Tailscale (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`), and WireGuard endpoint IPs natively via macOS packet-tunnel routes while keeping Snatch Encrypted DNS (DoH/DoT + Tailscale MagicDNS passthrough) active.
+4. The first time a native tunnel is enabled on a Mac, macOS shows a one-time "Allow Snatch to add VPN configurations" dialog. Once allowed, `snatch_set_vpn` and the menu bar toggle work immediately with zero prompts.
 
 ## 8. Post-Setup Verification
 

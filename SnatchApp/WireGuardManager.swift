@@ -1,520 +1,802 @@
+import Combine
 import Foundation
+import NetworkExtension
 
-public struct WireGuardProfile: Identifiable, Equatable, Hashable, Sendable {
-    public let name: String
-    public let configPath: String
-
+public struct WireGuardProfile: Identifiable, Hashable, Sendable {
     public var id: String { name }
+    public let name: String
+    public let path: String
+    public let endpoint: String
+    public let addresses: [String]
 }
 
-public enum WireGuardError: LocalizedError {
-    case wgQuickNotFound
+public enum WireGuardError: Error, LocalizedError {
     case noProfilesFound
     case unknownProfile(String)
-    case sudoNotConfigured(String)
+    case tunnelUnavailable(String)
+    case alreadyBusy
+    case legacyWGQuickConflict([String])
     case commandFailed(String)
 
     public var errorDescription: String? {
         switch self {
-        case .wgQuickNotFound:
-            return "wg-quick not found. Install wireguard-tools (e.g. brew install wireguard-tools)."
         case .noProfilesFound:
-            return "No WireGuard .conf profiles found in /opt/homebrew/etc/wireguard, /usr/local/etc/wireguard, or /etc/wireguard."
+            return "No WireGuard VPN profiles imported yet. Drop a .conf or .zip via Import… or call snatch_import_vpn_config."
         case .unknownProfile(let name):
-            return "WireGuard profile '\(name)' not found."
-        case .sudoNotConfigured(let wgPath):
-            return "Passwordless sudo is not configured for \(wgPath). Toggle from Snatch's menu bar UI, which prompts for Touch ID / admin password. Do not add a passwordless sudoers rule for wg-quick: config files can run PreUp/PostUp hooks as root."
+            return "Unknown WireGuard profile '\(name)'."
+        case .tunnelUnavailable(let msg):
+            return msg
+        case .alreadyBusy:
+            return "A WireGuard VPN operation is already in progress."
+        case .legacyWGQuickConflict(let ifaces):
+            let list = ifaces.joined(separator: ", ")
+            return "Legacy wg-quick tunnel (\(list)) is currently active. Stop it first (e.g. `sudo wg-quick down <profile>`) before starting Snatch's native WireGuard VPN."
         case .commandFailed(let msg):
             return msg
         }
     }
 }
 
-/// Generic WireGuard tunnel controller using standard wg-quick configs.
-/// Never reads .conf file contents (never touches private keys); inspects only
-/// filenames and /var/run/wireguard/*.name runtime markers.
-final class WireGuardManager: ObservableObject {
-    @Published var profiles: [WireGuardProfile] = []
-    @Published var activeProfile: String?
-    @Published var selectedProfile: String?
-    @Published var isBusy: Bool = false
-    @Published var lastError: String?
+/// Manages Snatch's native embedded WireGuard VPN (`NEPacketTunnelProvider`) and
+/// sanitized profile storage in `~/.config/snatch/vpn/`.
+/// Zero external `wg-quick` / Homebrew / `sudo` / Touch ID prompts required.
+public final class WireGuardManager: ObservableObject {
+    public static let tunnelDescription = "Snatch WireGuard VPN"
 
+    public static var defaultProfilesDirectory: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".config", isDirectory: true)
+            .appendingPathComponent("snatch", isDirectory: true)
+            .appendingPathComponent("vpn", isDirectory: true)
+    }
+
+    @Published public private(set) var profiles: [WireGuardProfile] = []
+    @Published public private(set) var activeProfile: String?
+    @Published public private(set) var isConnected: Bool = false
+    @Published public private(set) var isBusy: Bool = false
+    @Published public private(set) var lastError: String?
+    @Published public private(set) var rxBytes: UInt64 = 0
+    @Published public private(set) var txBytes: UInt64 = 0
+    @Published public private(set) var lastHandshakeSec: UInt64 = 0
+    @Published public var selectedProfile: String?
+
+    public var isAvailable: Bool {
+        !profiles.isEmpty
+    }
+
+    private let profilesDirectory: URL
+    private let enableSystemTunnel: Bool
     private let workQueue = DispatchQueue(label: "dev.drcmda.snatch.wireguard", qos: .userInitiated)
-    /// Serializes `wg-quick` up/down operations inside `performToggle`. Never use for fast getters.
     private let stateLock = NSLock()
-    /// Dedicated short-lived lock guarding only `cachedWGQuickPath` so reads from the main thread
-    /// or inside `performToggle` can never contend with or deadlock against `stateLock`.
-    private let pathCacheLock = NSLock()
-    private var cachedWGQuickPath: String?
 
-    private static let configDirectories = [
-        "/opt/homebrew/etc/wireguard",
-        "/usr/local/etc/wireguard",
-        "/etc/wireguard"
-    ]
+    private var cachedProfiles: [WireGuardProfile] = []
+    private var cachedActive: String?
+    private var cachedSelected: String?
+    private var cachedBusy: Bool = false
+    private var cachedError: String?
+    private var cachedRxBytes: UInt64 = 0
+    private var cachedTxBytes: UInt64 = 0
+    private var cachedLastHandshakeSec: UInt64 = 0
+    private var cachedManager: NETunnelProviderManager?
+    private var statusObserver: NSObjectProtocol?
 
-    private static let wgQuickCandidates = [
-        "/opt/homebrew/bin/wg-quick",
-        "/usr/local/bin/wg-quick"
-    ]
+    public init(profilesDirectory: URL? = nil, enableSystemTunnel: Bool = true) {
+        self.profilesDirectory = profilesDirectory ?? Self.defaultProfilesDirectory
+        self.enableSystemTunnel = enableSystemTunnel
 
-    private static let runtimeDir = "/var/run/wireguard"
-    private static let safePathEnv = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        let initial = Self.discoverProfiles(in: self.profilesDirectory)
+        self.cachedProfiles = initial
+        self.cachedSelected = initial.first?.name
+        self.profiles = initial
+        self.selectedProfile = initial.first?.name
 
-    var wgQuickPath: String? {
-        pathCacheLock.lock()
-        let cached = cachedWGQuickPath
-        pathCacheLock.unlock()
-        if let cached { return cached }
-        let found = Self.resolveWGQuickPath()
-        pathCacheLock.lock()
-        cachedWGQuickPath = found
-        pathCacheLock.unlock()
-        return found
-    }
-
-    private static func resolveWGQuickPath() -> String? {
-        wgQuickCandidates.first { FileManager.default.isExecutableFile(atPath: $0) }
-    }
-
-    var isAvailable: Bool {
-        !profiles.isEmpty && wgQuickPath != nil
-    }
-
-    var isConnected: Bool {
-        activeProfile != nil
-    }
-
-    init() {
-        cachedWGQuickPath = Self.resolveWGQuickPath()
-        refresh()
-    }
-
-    func refresh() {
-        workQueue.async { [weak self] in
-            guard let self else { return }
-            let wgPath = Self.resolveWGQuickPath()
-            self.pathCacheLock.lock()
-            self.cachedWGQuickPath = wgPath
-            self.pathCacheLock.unlock()
-            let discovered = self.discoverProfiles()
-            let active = self.detectActiveProfile(among: discovered)
-            DispatchQueue.main.async {
-                if self.profiles != discovered {
-                    self.profiles = discovered
-                }
-                if self.activeProfile != active {
-                    self.activeProfile = active
-                }
-                let nextSelected: String?
-                if let active {
-                    nextSelected = active
-                } else if self.selectedProfile == nil || !discovered.contains(where: { $0.name == self.selectedProfile }) {
-                    nextSelected = discovered.first?.name
-                } else {
-                    nextSelected = self.selectedProfile
-                }
-                if self.selectedProfile != nextSelected {
-                    self.selectedProfile = nextSelected
-                }
+        if enableSystemTunnel {
+            self.statusObserver = NotificationCenter.default.addObserver(
+                forName: .NEVPNStatusDidChange,
+                object: nil,
+                queue: nil
+            ) { [weak self] notification in
+                self?.handleVPNStatusNotification(notification)
             }
+            refresh()
         }
     }
 
-    func statusDictionary() -> [String: Any] {
-        let discovered = discoverProfiles()
-        let active = detectActiveProfile(among: discovered)
-        let available = !discovered.isEmpty && wgQuickPath != nil
-        var dict: [String: Any] = [
-            "available": available,
-            "connected": active != nil,
-            "active_profile": active as Any,
-            "profiles": discovered.map(\.name),
-            "wg_quick_path": wgQuickPath as Any,
-            "config_directories": Self.configDirectories
-        ]
-        if !available {
-            let helperPath = Bundle.main.url(forResource: "patch-mullvad-wg", withExtension: "py")?.path
-                ?? "/Applications/Snatch.app/Contents/Resources/patch-mullvad-wg.py"
-            dict["setup"] = [
-                "install_command": "brew install wireguard-tools",
-                "config_directories": Self.configDirectories,
-                "helper_script": helperPath,
-                "notes": "Put a standard WireGuard .conf (mode 0600) in one of config_directories using helper_script (strips DNS = so Snatch DoH + Tailscale MagicDNS work, adds PersistentKeepalive = 25, and preserves macOS -ifscope physical routes so Tailscale stays reachable alongside wg-quick). Never read/print private keys and never add passwordless sudoers rules for wg-quick; the user toggles VPN from Snatch's menu bar."
-            ]
-        }
-        return dict
-    }
-
-    /// Automatically connects the preferred (or first) WireGuard profile on launch if not already active.
-    /// Uses non-interactive sudo only so startup never blocks with an unexpected password dialog.
-    func autoConnectIfNeeded(preferredProfile: String?) {
-        workQueue.async { [weak self] in
-            guard let self else { return }
-            let discovered = self.discoverProfiles()
-            guard !discovered.isEmpty, self.wgQuickPath != nil else { return }
-            if let existing = self.detectActiveProfile(among: discovered) {
-                self.syncPublishedState(discovered: discovered, active: existing)
-                return
-            }
-            let target: String
-            if let preferredProfile, discovered.contains(where: { $0.name == preferredProfile }) {
-                target = preferredProfile
-            } else {
-                target = discovered[0].name
-            }
-            DispatchQueue.main.async { self.isBusy = true }
-            do {
-                _ = try self.performToggle(enabled: true, profile: target, interactive: false)
-                DispatchQueue.main.async {
-                    self.isBusy = false
-                    self.lastError = nil
-                }
-            } catch {
-                DispatchQueue.main.async {
-                    self.isBusy = false
-                    self.lastError = error.localizedDescription
-                }
-            }
+    deinit {
+        if let observer = statusObserver {
+            NotificationCenter.default.removeObserver(observer)
         }
     }
 
-    /// Synchronous toggle used by MCP (never shows a GUI password dialog).
-    func setEnabledSync(enabled: Bool, profile requestedProfile: String?) throws -> [String: Any] {
-        try performToggle(enabled: enabled, profile: requestedProfile, interactive: false)
-    }
+    // MARK: - Profile Import & Removal
 
-    /// Async toggle used by the Menu Bar UI (tries passwordless sudo first, falls back to macOS admin prompt).
-    func setEnabledFromUI(enabled: Bool, profile requestedProfile: String? = nil, completion: (() -> Void)? = nil) {
+    /// Imports a `.conf` or `.zip` (e.g. Mullvad download) into `~/.config/snatch/vpn/<name>.conf` (mode `0600`),
+    /// stripping `DNS =` and shell hooks (`PreUp`/`PostUp`/`PreDown`/`PostDown`) automatically.
+    /// Never returns or logs private keys.
+    public func importConfig(
+        from rawPath: String,
+        preferredEntry: String? = nil,
+        customName: String? = nil
+    ) throws -> [String: Any] {
+        let (parsed, sourceEntry, allEntries) = try WireGuardConfigParser.loadFromFile(
+            at: rawPath,
+            preferredEntry: preferredEntry
+        )
+
+        let rawProfileName: String
+        if let customName, !customName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            rawProfileName = customName
+        } else {
+            rawProfileName = ((sourceEntry as NSString).lastPathComponent as NSString).deletingPathExtension
+        }
+        let profileName = try WireGuardConfigParser.sanitizeProfileName(rawProfileName)
+        let destURL = profilesDirectory.appendingPathComponent("\(profileName).conf")
+
+        let sanitizedText = parsed.toSanitizedConfString()
+        try WireGuardConfigParser.writePrivateConf(sanitizedText, to: destURL)
+
+        let updatedProfiles = Self.discoverProfiles(in: profilesDirectory)
+        stateLock.lock()
+        cachedProfiles = updatedProfiles
+        cachedSelected = profileName
+        cachedError = nil
+        stateLock.unlock()
+
         DispatchQueue.main.async {
-            self.isBusy = true
+            self.profiles = updatedProfiles
+            self.selectedProfile = profileName
             self.lastError = nil
         }
-        workQueue.async { [weak self] in
-            guard let self else { return }
-            do {
-                _ = try self.performToggle(enabled: enabled, profile: requestedProfile, interactive: true)
-                DispatchQueue.main.async {
-                    self.isBusy = false
-                    self.lastError = nil
-                    completion?()
-                }
-            } catch {
-                DispatchQueue.main.async {
-                    self.isBusy = false
-                    self.lastError = error.localizedDescription
-                    completion?()
-                }
-            }
-        }
-    }
 
-    // MARK: - Core Toggle Implementation
-
-    private func performToggle(enabled: Bool, profile requestedProfile: String?, interactive: Bool) throws -> [String: Any] {
-        stateLock.lock()
-        defer { stateLock.unlock() }
-
-        guard let wgQuick = wgQuickPath else {
-            throw WireGuardError.wgQuickNotFound
-        }
-
-        let discovered = discoverProfiles()
-        guard !discovered.isEmpty else {
-            throw WireGuardError.noProfilesFound
-        }
-
-        let currentActive = detectActiveProfile(among: discovered)
-
-        if enabled {
-            let targetName: String
-            if let requestedProfile, !requestedProfile.isEmpty {
-                guard discovered.contains(where: { $0.name == requestedProfile }) else {
-                    throw WireGuardError.unknownProfile(requestedProfile)
-                }
-                targetName = requestedProfile
-            } else {
-                targetName = currentActive ?? selectedProfile ?? discovered[0].name
-            }
-
-            if currentActive == targetName {
-                syncPublishedState(discovered: discovered, active: targetName)
-                return statusDictionary()
-            }
-
-            if let existing = currentActive, existing != targetName {
-                try runWGQuick(wgQuick, action: "down", profile: existing, interactive: interactive)
-            }
-            try runWGQuick(wgQuick, action: "up", profile: targetName, interactive: interactive)
-
-            let updatedActive = detectActiveProfile(among: discovered) ?? targetName
-            syncPublishedState(discovered: discovered, active: updatedActive)
-            return statusDictionary()
-        } else {
-            let targetName: String?
-            if let requestedProfile, !requestedProfile.isEmpty {
-                guard discovered.contains(where: { $0.name == requestedProfile }) else {
-                    throw WireGuardError.unknownProfile(requestedProfile)
-                }
-                targetName = requestedProfile
-            } else {
-                targetName = currentActive
-            }
-
-            if let targetName, currentActive == targetName || requestedProfile != nil {
-                try runWGQuick(wgQuick, action: "down", profile: targetName, interactive: interactive)
-            }
-
-            let updatedActive = detectActiveProfile(among: discovered)
-            syncPublishedState(discovered: discovered, active: updatedActive)
-            return statusDictionary()
-        }
-    }
-
-    private func syncPublishedState(discovered: [WireGuardProfile], active: String?) {
-        DispatchQueue.main.async {
-            if self.profiles != discovered {
-                self.profiles = discovered
-            }
-            if self.activeProfile != active {
-                self.activeProfile = active
-            }
-            if let active, self.selectedProfile != active {
-                self.selectedProfile = active
-            }
-        }
-    }
-
-    // MARK: - Discovery & Runtime Detection
-
-    private func discoverProfiles() -> [WireGuardProfile] {
-        let fm = FileManager.default
-        var seen = Set<String>()
-        var result: [WireGuardProfile] = []
-
-        for dir in Self.configDirectories {
-            guard let items = try? fm.contentsOfDirectory(atPath: dir) else { continue }
-            for file in items.sorted() where file.hasSuffix(".conf") {
-                let stem = String(file.dropLast(5))
-                guard Self.isSafeProfileName(stem), !seen.contains(stem) else { continue }
-                seen.insert(stem)
-                result.append(WireGuardProfile(name: stem, configPath: (dir as NSString).appendingPathComponent(file)))
-            }
+        let meta = parsed.metadata(name: profileName)
+        var result: [String: Any] = [
+            "imported": true,
+            "profile": profileName,
+            "source_entry": (sourceEntry as NSString).lastPathComponent,
+            "endpoint": meta.endpoint,
+            "addresses": meta.addresses,
+            "allowed_ips": meta.allowedIPs,
+            "mtu": Int(meta.mtu),
+            "peer_count": meta.peerCount,
+            "stripped_dns": meta.strippedDNS,
+            "stripped_scripts": meta.strippedScripts,
+            "profiles": updatedProfiles.map(\.name)
+        ]
+        if allEntries.count > 1 {
+            result["archive_entry_count"] = allEntries.count
+            result["archive_entries_sample"] = Array(allEntries.prefix(12).map { ($0 as NSString).lastPathComponent })
         }
         return result
     }
 
-    private func detectActiveProfile(among profiles: [WireGuardProfile]) -> String? {
-        let fm = FileManager.default
-        guard let entries = try? fm.contentsOfDirectory(atPath: Self.runtimeDir) else {
-            return nil
+    public func removeProfile(named rawName: String) throws -> [String: Any] {
+        let profileName = try WireGuardConfigParser.sanitizeProfileName(rawName)
+        let targetURL = profilesDirectory.appendingPathComponent("\(profileName).conf")
+        guard FileManager.default.fileExists(atPath: targetURL.path) else {
+            throw WireGuardError.unknownProfile(profileName)
         }
-        // Require at least one active utun socket alongside the .name marker so stale markers don't false-positive.
-        let hasSocket = entries.contains { $0.hasSuffix(".sock") }
-        guard hasSocket else { return nil }
 
-        let nameMarkers = Set(entries.filter { $0.hasSuffix(".name") }.map { String($0.dropLast(5)) })
-        for profile in profiles {
-            if nameMarkers.contains(profile.name) {
-                return profile.name
+        stateLock.lock()
+        let currentlyActive = cachedActive
+        stateLock.unlock()
+
+        if currentlyActive == profileName && enableSystemTunnel {
+            _ = try? setEnabledSync(enabled: false, profile: nil)
+        }
+
+        try FileManager.default.removeItem(at: targetURL)
+        let updatedProfiles = Self.discoverProfiles(in: profilesDirectory)
+
+        stateLock.lock()
+        cachedProfiles = updatedProfiles
+        if cachedSelected == profileName {
+            cachedSelected = updatedProfiles.first?.name
+        }
+        if cachedActive == profileName {
+            cachedActive = nil
+        }
+        let nextSelected = cachedSelected
+        stateLock.unlock()
+
+        DispatchQueue.main.async {
+            self.profiles = updatedProfiles
+            self.selectedProfile = nextSelected
+            if self.activeProfile == profileName {
+                self.activeProfile = nil
+                self.isConnected = false
             }
         }
-        return nameMarkers.sorted().first
+
+        return [
+            "removed": true,
+            "profile": profileName,
+            "profiles": updatedProfiles.map(\.name)
+        ]
     }
 
-    static func isSafeProfileName(_ name: String) -> Bool {
-        guard !name.isEmpty, name.count <= 64 else { return false }
-        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")
-        return name.unicodeScalars.allSatisfy { allowed.contains($0) }
-    }
+    // MARK: - Refresh & Status
 
-    /// POSIX shell snippet (no double quotes or backslashes, safe inside AppleScript
-    /// `do shell script "..."`) that ensures an interface-scoped (`-ifscope`) default
-    /// route exists on the physical default interface after `wg-quick up`, or removes
-    /// it after `wg-quick down`.
-    ///
-    /// Why: `wg-quick` installs split-default routes (`0/1`, `128.0/1`, `::/1`, `8000::/1`)
-    /// onto its `utun` interface. On macOS, sockets bound to the physical interface via
-    /// `IP_BOUND_IF` (notably Tailscale's `IPNExtension`) fail with `ENETUNREACH` unless
-    /// the physical interface also has an `-ifscope <if>` default route. Regular unbound
-    /// traffic still routes 100% through WireGuard (`0/1` and `128.0/1`).
-    static func tailscaleIfscopeRouteCommand(action: String) -> String {
-        if action == "up" {
-            return [
-                "gw4=$(/sbin/route -n get -inet default 2>/dev/null | /usr/bin/awk '/gateway:/{print $2; exit}')",
-                "if4=$(/sbin/route -n get -inet default 2>/dev/null | /usr/bin/awk '/interface:/{print $2; exit}')",
-                "case $if4/$gw4 in /*|*/|utun*/*|lo*/*) ;; *) /sbin/route -q -n add -inet default $gw4 -ifscope $if4 2>/dev/null || /sbin/route -q -n change -inet default $gw4 -ifscope $if4 2>/dev/null || true ;; esac",
-                "gw6=$(/sbin/route -n get -inet6 default 2>/dev/null | /usr/bin/awk '/gateway:/{print $2; exit}')",
-                "if6=$(/sbin/route -n get -inet6 default 2>/dev/null | /usr/bin/awk '/interface:/{print $2; exit}')",
-                "case $if6/$gw6 in /*|*/|utun*/*|lo*/*) ;; *) /sbin/route -q -n add -inet6 default $gw6 -ifscope $if6 2>/dev/null || /sbin/route -q -n change -inet6 default $gw6 -ifscope $if6 2>/dev/null || true ;; esac"
-            ].joined(separator: "; ")
-        } else {
-            return [
-                "if4=$(/sbin/route -n get -inet default 2>/dev/null | /usr/bin/awk '/interface:/{print $2; exit}')",
-                "case $if4 in ''|utun*|lo*) ;; *) /sbin/route -q -n delete -inet default -ifscope $if4 2>/dev/null || true ;; esac",
-                "if6=$(/sbin/route -n get -inet6 default 2>/dev/null | /usr/bin/awk '/interface:/{print $2; exit}')",
-                "case $if6 in ''|utun*|lo*) ;; *) /sbin/route -q -n delete -inet6 default -ifscope $if6 2>/dev/null || true ;; esac"
-            ].joined(separator: "; ")
+    public func refresh() {
+        workQueue.async { [weak self] in
+            self?.refreshSync()
         }
     }
 
-    /// Non-privileged check: returns true when the physical default IPv4 interface
-    /// currently lacks an `-ifscope` route (e.g. after `wg-quick up` on an older
-    /// `.conf` without the `PostUp` hook).
-    static func needsTailscaleIfscopeRoute() -> Bool {
-        let (code, output) = runProcess(
-            executable: "/sbin/route",
-            arguments: ["-n", "get", "-inet", "default"],
-            environment: ["PATH": Self.safePathEnv]
-        )
-        guard code == 0 else { return false }
-        var iface: String?
-        for rawLine in output.split(separator: "\n") {
-            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
-            if trimmed.hasPrefix("interface:") {
-                iface = trimmed.dropFirst("interface:".count).trimmingCharacters(in: .whitespaces)
-                break
-            }
-        }
-        guard let iface, !iface.isEmpty, !iface.hasPrefix("utun"), !iface.hasPrefix("lo") else {
-            return false
-        }
-        let (probeCode, _) = runProcess(
-            executable: "/sbin/route",
-            arguments: ["-n", "get", "-ifscope", iface, "1.1.1.1"],
-            environment: ["PATH": Self.safePathEnv]
-        )
-        return probeCode != 0
-    }
+    @discardableResult
+    public func refreshSync() -> [String: Any] {
+        let found = Self.discoverProfiles(in: profilesDirectory)
 
-    /// Best-effort non-interactive helper used only after `sudo -n wg-quick` succeeds.
-    /// Configs prepared with `patch-mullvad-wg.py` already run this in `PostUp`/`PreDown`.
-    private static func bestEffortIfscopeRouteNonInteractive(action: String) {
-        let cmd = tailscaleIfscopeRouteCommand(action: action)
-        _ = runProcess(
-            executable: "/usr/bin/sudo",
-            arguments: ["-n", "/bin/sh", "-c", cmd],
-            environment: ["PATH": Self.safePathEnv]
-        )
-    }
+        var active: String?
+        var connected = false
+        var rx: UInt64 = 0
+        var tx: UInt64 = 0
+        var handshake: UInt64 = 0
 
-    // MARK: - Process Execution
+        if enableSystemTunnel, let manager = loadExistingManagerSync() {
+            stateLock.lock()
+            cachedManager = manager
+            stateLock.unlock()
 
-    private func runWGQuick(_ wgQuick: String, action: String, profile: String, interactive: Bool) throws {
-        guard action == "up" || action == "down", Self.isSafeProfileName(profile) else {
-            throw WireGuardError.commandFailed("Invalid WireGuard action or profile name.")
-        }
-
-        // 1. Try non-interactive passwordless sudo first (instant if /etc/sudoers.d/snatch-wireguard is installed)
-        let (code, output) = Self.runProcess(
-            executable: "/usr/bin/sudo",
-            arguments: ["-n", wgQuick, action, profile],
-            environment: ["PATH": Self.safePathEnv]
-        )
-        if code == 0 {
-            if action == "up" {
-                if Self.needsTailscaleIfscopeRoute() {
-                    Self.bestEffortIfscopeRouteNonInteractive(action: "up")
-                    if Self.needsTailscaleIfscopeRoute(), interactive {
-                        // Older .conf without PostUp + sudoers limited to wg-quick:
-                        // prompt once to install the -ifscope route so Tailscale stays reachable.
-                        let routeFix = Self.tailscaleIfscopeRouteCommand(action: "up")
-                        let script = "do shell script \"\(routeFix)\" with administrator privileges"
-                        _ = Self.runProcess(executable: "/usr/bin/osascript", arguments: ["-e", script], environment: nil)
+            let status = manager.connection.status
+            if status == .connected || status == .reasserting {
+                connected = true
+                let proto = manager.protocolConfiguration as? NETunnelProviderProtocol
+                active = (proto?.providerConfiguration?["profileName"] as? String)
+                    ?? found.first?.name
+                if let stats = fetchStatsSync(from: manager) {
+                    rx = stats.rxBytes
+                    tx = stats.txBytes
+                    handshake = stats.lastHandshakeSec
+                    if !stats.profile.isEmpty {
+                        active = stats.profile
                     }
                 }
-            } else {
-                Self.bestEffortIfscopeRouteNonInteractive(action: "down")
             }
-            return
         }
 
-        let needsPassword = output.lowercased().contains("password is required")
-            || output.lowercased().contains("a password is required")
-            || output.lowercased().contains("not allowed to execute")
-
-        if !needsPassword {
-            let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
-            throw WireGuardError.commandFailed(trimmed.isEmpty ? "wg-quick \(action) \(profile) failed (exit \(code))." : trimmed)
+        stateLock.lock()
+        cachedProfiles = found
+        cachedActive = connected ? active : nil
+        cachedRxBytes = connected ? rx : 0
+        cachedTxBytes = connected ? tx : 0
+        cachedLastHandshakeSec = connected ? handshake : 0
+        if let active, connected {
+            cachedSelected = active
+        } else if cachedSelected == nil || !found.contains(where: { $0.name == cachedSelected }) {
+            cachedSelected = found.first?.name
         }
+        let selected = cachedSelected
+        stateLock.unlock()
 
-        guard interactive else {
-            throw WireGuardError.sudoNotConfigured(wgQuick)
-        }
-
-        // 2. Interactive UI fallback: macOS native administrator prompt (Touch ID / password).
-        // Chain the -ifscope route helper inside the same privileged shell so Tailscale
-        // IPNExtension keeps physical-interface connectivity without a second admin prompt.
-        let routeFix = Self.tailscaleIfscopeRouteCommand(action: action)
-        let shellCmd = "PATH=\(Self.safePathEnv) \(wgQuick) \(action) \(profile) && (\(routeFix))"
-        let script = "do shell script \"\(shellCmd)\" with administrator privileges"
-        let (osaCode, osaOutput) = Self.runProcess(
-            executable: "/usr/bin/osascript",
-            arguments: ["-e", script],
-            environment: nil
-        )
-        if osaCode != 0 {
-            let trimmed = osaOutput.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.lowercased().contains("user canceled") || trimmed.contains("-128") {
-                return
+        DispatchQueue.main.async {
+            self.profiles = found
+            self.activeProfile = connected ? active : nil
+            self.isConnected = connected
+            self.rxBytes = connected ? rx : 0
+            self.txBytes = connected ? tx : 0
+            self.lastHandshakeSec = connected ? handshake : 0
+            if self.selectedProfile != selected {
+                self.selectedProfile = selected
             }
-            throw WireGuardError.commandFailed(trimmed.isEmpty ? "Administrator authorization failed." : trimmed)
+        }
+
+        return statusDictionary()
+    }
+
+    public func statusDictionary() -> [String: Any] {
+        stateLock.lock()
+        let profs = cachedProfiles
+        let active = cachedActive
+        let selected = cachedSelected
+        let busy = cachedBusy
+        let err = cachedError
+        let rx = cachedRxBytes
+        let tx = cachedTxBytes
+        let handshake = cachedLastHandshakeSec
+        stateLock.unlock()
+
+        let legacyIfaces = Self.activeLegacyWGQuickInterfaces()
+
+        var dict: [String: Any] = [
+            "native": true,
+            "available": !profs.isEmpty,
+            "connected": active != nil,
+            "busy": busy,
+            "profiles": profs.map(\.name),
+            "profile_details": profs.map { p in
+                [
+                    "name": p.name,
+                    "endpoint": p.endpoint,
+                    "addresses": p.addresses
+                ] as [String: Any]
+            },
+            "profiles_dir": profilesDirectory.path
+        ]
+        if let active {
+            dict["active_profile"] = active
+            dict["rx_bytes"] = rx
+            dict["tx_bytes"] = tx
+            if handshake > 0 {
+                dict["last_handshake_sec"] = handshake
+            }
+        }
+        if let selected { dict["selected_profile"] = selected }
+        if !legacyIfaces.isEmpty { dict["legacy_wg_quick_interfaces"] = legacyIfaces }
+        if let err { dict["last_error"] = err }
+        return dict
+    }
+
+    // MARK: - Connect / Disconnect
+
+    /// Triggered from the menu bar UI (async). Native `NETunnelProviderManager` requires
+    /// zero `sudo` or Touch ID prompts after the one-time macOS "Allow VPN configuration" click.
+    public func setEnabledFromUI(enabled: Bool, profile: String? = nil) {
+        workQueue.async { [weak self] in
+            guard let self else { return }
+            do {
+                _ = try self.performToggle(enabled: enabled, requestedProfile: profile)
+            } catch {
+                self.setError(error.localizedDescription)
+            }
         }
     }
 
-    /// Grace period for pipe drainage after the child exits. A grandchild that
-    /// inherits stdout can hold the pipe open indefinitely; without a bound the
-    /// drain wait (and the toggle stateLock held by callers) wedges forever.
-    private static let drainGraceSeconds: TimeInterval = 5
+    /// Synchronous entry point used by MCP (`snatch_set_vpn` and `snatch_import_vpn_config`).
+    public func setEnabledSync(enabled: Bool, profile: String? = nil) throws -> [String: Any] {
+        return try performToggle(enabled: enabled, requestedProfile: profile)
+    }
 
-    /// Runs a child process capturing combined stdout/stderr. The pipe is drained
-    /// on a reader thread *while* the child runs: waiting first and reading after
-    /// deadlocks once output exceeds the 64 KB pipe buffer (child blocks writing,
-    /// parent blocks in waitUntilExit). Internal (not private) so tests can
-    /// exercise the >64 KB case with a stub executable.
-    static func runProcess(executable: String, arguments: [String], environment: [String: String]?) -> (Int32, String) {
+    /// Auto-connects on launch when `config.vpnAutoConnect` is true.
+    public func autoConnectIfNeeded(preferredProfile: String?) {
+        workQueue.async { [weak self] in
+            guard let self else { return }
+            _ = self.refreshSync()
+            self.stateLock.lock()
+            let connected = self.cachedActive != nil
+            let profs = self.cachedProfiles
+            self.stateLock.unlock()
+            guard !connected, !profs.isEmpty else { return }
+            let target = preferredProfile.flatMap { name in profs.contains(where: { $0.name == name }) ? name : nil }
+                ?? profs.first?.name
+            do {
+                _ = try self.performToggle(enabled: true, requestedProfile: target)
+            } catch {
+                self.setError(error.localizedDescription)
+            }
+        }
+    }
+
+    private func performToggle(enabled: Bool, requestedProfile: String?) throws -> [String: Any] {
+        let freshProfiles = Self.discoverProfiles(in: profilesDirectory)
+
+        stateLock.lock()
+        if cachedBusy {
+            stateLock.unlock()
+            throw WireGuardError.alreadyBusy
+        }
+        cachedProfiles = freshProfiles
+        cachedBusy = true
+        cachedError = nil
+        let currentActive = cachedActive
+        let currentSelected = cachedSelected
+        stateLock.unlock()
+
+        DispatchQueue.main.async {
+            self.profiles = freshProfiles
+            self.isBusy = true
+            self.lastError = nil
+        }
+
+        defer {
+            stateLock.lock()
+            cachedBusy = false
+            stateLock.unlock()
+            DispatchQueue.main.async {
+                self.isBusy = false
+            }
+        }
+
+        if enabled {
+            guard !freshProfiles.isEmpty else {
+                throw WireGuardError.noProfilesFound
+            }
+            let targetName = requestedProfile ?? currentSelected ?? freshProfiles.first!.name
+            guard let profile = freshProfiles.first(where: { $0.name == targetName }) else {
+                throw WireGuardError.unknownProfile(targetName)
+            }
+
+            guard enableSystemTunnel else {
+                throw WireGuardError.tunnelUnavailable("Native system tunnel is disabled in this environment.")
+            }
+
+            let legacy = Self.activeLegacyWGQuickInterfaces()
+            if !legacy.isEmpty {
+                let err = WireGuardError.legacyWGQuickConflict(legacy)
+                setError(err.localizedDescription)
+                throw err
+            }
+
+            let (parsed, _, _) = try WireGuardConfigParser.loadFromFile(at: profile.path)
+            let configData = try JSONEncoder().encode(parsed)
+
+            let manager = try loadOrCreateManagerSync(
+                serverAddress: parsed.primaryEndpointDisplay,
+                profileName: profile.name
+            )
+
+            // If switching profiles while connected, cleanly stop first.
+            if manager.connection.status == .connected || manager.connection.status == .connecting {
+                if currentActive == profile.name && manager.connection.status == .connected {
+                    return refreshSync()
+                }
+                manager.connection.stopVPNTunnel()
+                _ = waitForStatus(of: manager.connection, matching: { $0 == .disconnected || $0 == .invalid }, timeout: 5.0)
+            }
+
+            guard let session = manager.connection as? NETunnelProviderSession else {
+                throw WireGuardError.tunnelUnavailable("macOS did not return a NETunnelProviderSession for Snatch WireGuard.")
+            }
+
+            let options: [String: NSObject] = [
+                "wgConfigJSON": configData as NSData,
+                "profileName": profile.name as NSString
+            ]
+
+            do {
+                try session.startTunnel(options: options)
+            } catch {
+                setError(error.localizedDescription)
+                throw WireGuardError.commandFailed("Failed to start WireGuard tunnel: \(error.localizedDescription)")
+            }
+
+            let reachedConnected = waitForStatus(
+                of: manager.connection,
+                matching: { $0 == .connected },
+                failOn: { $0 == .disconnected || $0 == .invalid },
+                timeout: 12.0
+            )
+
+            if !reachedConnected {
+                let disconnectMsg = fetchLastDisconnectErrorMessage(for: manager.connection)
+                let finalStatus = manager.connection.status
+                let detail = disconnectMsg
+                    ?? (finalStatus == .connecting
+                        ? "Timed out waiting for WireGuard tunnel to connect."
+                        : "WireGuard tunnel disconnected immediately (status=\(finalStatus.rawValue)). Ensure Snatch's System Extension is activated.")
+                setError(detail)
+                throw WireGuardError.commandFailed(detail)
+            }
+
+            stateLock.lock()
+            cachedManager = manager
+            cachedActive = profile.name
+            cachedSelected = profile.name
+            cachedError = nil
+            stateLock.unlock()
+
+            DispatchQueue.main.async {
+                self.activeProfile = profile.name
+                self.selectedProfile = profile.name
+                self.isConnected = true
+                self.lastError = nil
+            }
+            return refreshSync()
+        } else {
+            guard enableSystemTunnel else {
+                return statusDictionary()
+            }
+            if let manager = loadExistingManagerSync() {
+                if manager.connection.status != .disconnected && manager.connection.status != .invalid {
+                    manager.connection.stopVPNTunnel()
+                    _ = waitForStatus(of: manager.connection, matching: { $0 == .disconnected || $0 == .invalid }, timeout: 5.0)
+                }
+            }
+
+            stateLock.lock()
+            cachedActive = nil
+            cachedRxBytes = 0
+            cachedTxBytes = 0
+            cachedLastHandshakeSec = 0
+            cachedError = nil
+            stateLock.unlock()
+
+            DispatchQueue.main.async {
+                self.activeProfile = nil
+                self.isConnected = false
+                self.rxBytes = 0
+                self.txBytes = 0
+                self.lastHandshakeSec = 0
+                self.lastError = nil
+            }
+            return refreshSync()
+        }
+    }
+
+    // MARK: - NETunnelProviderManager Helpers
+
+    private func loadExistingManagerSync() -> NETunnelProviderManager? {
+        let sem = DispatchSemaphore(value: 0)
+        var found: NETunnelProviderManager?
+        NETunnelProviderManager.loadAllFromPreferences { managers, _ in
+            found = managers?.first(where: {
+                ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == SharedConstants.extensionBundleID
+            })
+            sem.signal()
+        }
+        _ = sem.wait(timeout: .now() + 5.0)
+        return found
+    }
+
+    private func loadOrCreateManagerSync(serverAddress: String, profileName: String) throws -> NETunnelProviderManager {
+        let semLoad = DispatchSemaphore(value: 0)
+        var managersResult: [NETunnelProviderManager]?
+        var loadError: Error?
+
+        NETunnelProviderManager.loadAllFromPreferences { managers, error in
+            managersResult = managers
+            loadError = error
+            semLoad.signal()
+        }
+        guard semLoad.wait(timeout: .now() + 10.0) == .success else {
+            throw WireGuardError.tunnelUnavailable("Timed out loading macOS VPN preferences.")
+        }
+        if let loadError {
+            throw WireGuardError.tunnelUnavailable("Failed to load macOS VPN preferences: \(loadError.localizedDescription)")
+        }
+
+        let manager = managersResult?.first(where: {
+            ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == SharedConstants.extensionBundleID
+        }) ?? NETunnelProviderManager()
+
+        let proto = (manager.protocolConfiguration as? NETunnelProviderProtocol) ?? NETunnelProviderProtocol()
+        proto.providerBundleIdentifier = SharedConstants.extensionBundleID
+        proto.serverAddress = serverAddress.isEmpty ? "WireGuard" : serverAddress
+        proto.includeAllNetworks = false
+        proto.excludeLocalNetworks = true
+        // Store only the non-sensitive profile name; private keys are passed transiently in startTunnel(options:).
+        proto.providerConfiguration = ["profileName": profileName]
+
+        manager.protocolConfiguration = proto
+        manager.localizedDescription = Self.tunnelDescription
+        manager.isEnabled = true
+
+        let semSave = DispatchSemaphore(value: 0)
+        var saveError: Error?
+        manager.saveToPreferences { error in
+            saveError = error
+            semSave.signal()
+        }
+        // Give the user up to 45s to approve the one-time macOS "Allow VPN configurations" dialog.
+        guard semSave.wait(timeout: .now() + 45.0) == .success else {
+            throw WireGuardError.tunnelUnavailable("Timed out waiting for macOS VPN permission approval.")
+        }
+        if let saveError {
+            throw WireGuardError.tunnelUnavailable("Could not save VPN configuration (click Allow in macOS prompt): \(saveError.localizedDescription)")
+        }
+
+        let semReload = DispatchSemaphore(value: 0)
+        var reloadError: Error?
+        manager.loadFromPreferences { error in
+            reloadError = error
+            semReload.signal()
+        }
+        _ = semReload.wait(timeout: .now() + 5.0)
+        if let reloadError {
+            throw WireGuardError.tunnelUnavailable("Could not reload VPN configuration: \(reloadError.localizedDescription)")
+        }
+
+        stateLock.lock()
+        cachedManager = manager
+        stateLock.unlock()
+        return manager
+    }
+
+    private func waitForStatus(
+        of connection: NEVPNConnection,
+        matching predicate: (NEVPNStatus) -> Bool,
+        failOn: ((NEVPNStatus) -> Bool)? = nil,
+        timeout: TimeInterval
+    ) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        var sawTransitioning = false
+        while Date() < deadline {
+            let status = connection.status
+            if predicate(status) { return true }
+            if status == .connecting || status == .reasserting {
+                sawTransitioning = true
+            }
+            if sawTransitioning, let failOn, failOn(status) {
+                return false
+            }
+            Thread.sleep(forTimeInterval: 0.15)
+        }
+        return predicate(connection.status)
+    }
+
+    private func fetchLastDisconnectErrorMessage(for connection: NEVPNConnection) -> String? {
+        guard #available(macOS 13.0, *) else { return nil }
+        let sem = DispatchSemaphore(value: 0)
+        var message: String?
+        connection.fetchLastDisconnectError { error in
+            if let error {
+                message = error.localizedDescription
+            }
+            sem.signal()
+        }
+        _ = sem.wait(timeout: .now() + 2.0)
+        return message
+    }
+
+    private struct TunnelStats {
+        let profile: String
+        let rxBytes: UInt64
+        let txBytes: UInt64
+        let lastHandshakeSec: UInt64
+    }
+
+    private func fetchStatsSync(from manager: NETunnelProviderManager) -> TunnelStats? {
+        guard let session = manager.connection as? NETunnelProviderSession,
+              manager.connection.status == .connected,
+              let req = "stats".data(using: .utf8) else {
+            return nil
+        }
+        let sem = DispatchSemaphore(value: 0)
+        var result: TunnelStats?
+        do {
+            try session.sendProviderMessage(req) { responseData in
+                defer { sem.signal() }
+                guard let responseData,
+                      let obj = try? JSONSerialization.jsonObject(with: responseData) as? [String: Any] else {
+                    return
+                }
+                let profile = (obj["profile"] as? String) ?? ""
+                let rx = (obj["rx_bytes"] as? NSNumber)?.uint64Value ?? 0
+                let tx = (obj["tx_bytes"] as? NSNumber)?.uint64Value ?? 0
+                let hs = (obj["last_handshake_sec"] as? NSNumber)?.uint64Value ?? 0
+                result = TunnelStats(profile: profile, rxBytes: rx, txBytes: tx, lastHandshakeSec: hs)
+            }
+        } catch {
+            return nil
+        }
+        _ = sem.wait(timeout: .now() + 1.5)
+        return result
+    }
+
+    private func handleVPNStatusNotification(_ notification: Notification) {
+        guard let connection = notification.object as? NEVPNConnection else { return }
+        stateLock.lock()
+        let tracked = cachedManager?.connection
+        stateLock.unlock()
+        if let tracked, tracked !== connection { return }
+
+        let status = connection.status
+        if status == .connected || status == .disconnected || status == .invalid {
+            refresh()
+        }
+    }
+
+    private func setError(_ message: String) {
+        stateLock.lock()
+        cachedError = message
+        stateLock.unlock()
+        DispatchQueue.main.async {
+            self.lastError = message
+        }
+    }
+
+    // MARK: - Profile Discovery & Legacy Detection
+
+    public static func discoverProfiles(in directory: URL) -> [WireGuardProfile] {
+        let fm = FileManager.default
+        guard let entries = try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) else {
+            return []
+        }
+
+        var discovered: [WireGuardProfile] = []
+        for url in entries where url.pathExtension.lowercased() == "conf" {
+            let name = url.deletingPathExtension().lastPathComponent
+            guard (try? WireGuardConfigParser.sanitizeProfileName(name)) == name else { continue }
+            guard let text = try? String(contentsOf: url, encoding: .utf8),
+                  let parsed = try? WireGuardConfigParser.parse(text) else {
+                continue
+            }
+            discovered.append(WireGuardProfile(
+                name: name,
+                path: url.path,
+                endpoint: parsed.primaryEndpointDisplay,
+                addresses: parsed.interface.addresses.map(\.stringValue)
+            ))
+        }
+        return discovered.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+
+    /// Detects active external `wg-quick` tunnels via `/var/run/wireguard/*.name` so we can
+    /// warn the user instead of colliding over full-tunnel routes.
+    public static func activeLegacyWGQuickInterfaces() -> [String] {
+        let fm = FileManager.default
+        let runDir = "/var/run/wireguard"
+        guard let entries = try? fm.contentsOfDirectory(atPath: runDir) else { return [] }
+        var active: [String] = []
+        for entry in entries where entry.hasSuffix(".name") {
+            let namePath = "\(runDir)/\(entry)"
+            let profileName = String(entry.dropLast(5))
+            guard let utun = try? String(contentsOfFile: namePath, encoding: .utf8)
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+                  !utun.isEmpty else {
+                continue
+            }
+            let sockPath = "\(runDir)/\(utun).sock"
+            if fm.fileExists(atPath: sockPath) {
+                active.append("\(profileName) (\(utun))")
+            }
+        }
+        return active.sorted()
+    }
+
+    /// Safe bounded process runner (drains pipes concurrently so >64 KB output never deadlocks,
+    /// and returns even if a detached grandchild keeps stdout open).
+    public static func runProcess(
+        executable: String,
+        arguments: [String],
+        environment: [String: String]? = nil,
+        timeout: TimeInterval = 15
+    ) -> (Int32, String) {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: executable)
         proc.arguments = arguments
-        if let environment {
-            var env = ProcessInfo.processInfo.environment
-            for (k, v) in environment { env[k] = v }
-            proc.environment = env
-        }
-        let pipe = Pipe()
-        proc.standardOutput = pipe
-        proc.standardError = pipe
+        if let environment { proc.environment = environment }
+
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+
         do {
             try proc.run()
-            let drained = DispatchSemaphore(value: 0)
-            let captureLock = NSLock()
-            var captured = Data()
-            let reader = Thread {
-                let handle = pipe.fileHandleForReading
-                while true {
-                    let chunk = handle.availableData
-                    if chunk.isEmpty { break } // EOF: all write ends closed
-                    captureLock.lock()
-                    captured.append(chunk)
-                    captureLock.unlock()
-                }
-                drained.signal()
-            }
-            reader.qualityOfService = Thread.current.qualityOfService
-            reader.start()
-            proc.waitUntilExit()
-            // Bounded grace: if a grandchild holds the pipe open after the child
-            // exits, return what was captured instead of wedging the caller
-            // (performToggle holds stateLock across this call).
-            _ = drained.wait(timeout: .now() + Self.drainGraceSeconds)
-            captureLock.lock()
-            let snapshot = captured
-            captureLock.unlock()
-            let text = String(data: snapshot, encoding: .utf8) ?? ""
-            return (proc.terminationStatus, text)
         } catch {
             return (-1, error.localizedDescription)
         }
+
+        let bufLock = NSLock()
+        var outData = Data()
+        var errData = Data()
+        let drainGroup = DispatchGroup()
+
+        func startDrain(_ pipe: Pipe, into target: @escaping (Data) -> Void) {
+            drainGroup.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                let fh = pipe.fileHandleForReading
+                while true {
+                    let chunk = fh.availableData
+                    if chunk.isEmpty { break }
+                    bufLock.lock()
+                    target(chunk)
+                    bufLock.unlock()
+                }
+                drainGroup.leave()
+            }
+        }
+
+        startDrain(outPipe) { outData.append($0) }
+        startDrain(errPipe) { errData.append($0) }
+
+        let exitSem = DispatchSemaphore(value: 0)
+        proc.terminationHandler = { _ in exitSem.signal() }
+        if exitSem.wait(timeout: .now() + timeout) == .timedOut {
+            proc.terminate()
+            _ = exitSem.wait(timeout: .now() + 2.0)
+        }
+
+        _ = drainGroup.wait(timeout: .now() + 2.0)
+        try? outPipe.fileHandleForReading.close()
+        try? errPipe.fileHandleForReading.close()
+
+        bufLock.lock()
+        let outStr = String(data: outData, encoding: .utf8) ?? ""
+        let errStr = String(data: errData, encoding: .utf8) ?? ""
+        bufLock.unlock()
+
+        let combined = errStr.isEmpty ? outStr : (outStr.isEmpty ? errStr : "\(outStr)\n\(errStr)")
+        return (proc.terminationStatus, combined)
     }
 }

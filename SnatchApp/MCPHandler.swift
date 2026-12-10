@@ -15,6 +15,8 @@ public protocol SnatchControlDelegate: AnyObject {
     func mcpSetMode(_ mode: FirewallMode) throws -> SnatchConfig
     func mcpReloadRules() -> [String: Any]
     func mcpSetVPN(enabled: Bool, profile: String?) throws -> [String: Any]
+    func mcpImportVPNConfig(path: String, entry: String?, name: String?, activate: Bool) throws -> [String: Any]
+    func mcpRemoveVPNConfig(profile: String) throws -> [String: Any]
     func mcpDNSSubscriptions(action: String, id: String?, name: String?, url: String?) throws -> [String: Any]
 }
 
@@ -47,7 +49,7 @@ public final class MCPHandler {
 
         switch method {
         case "initialize":
-            let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.4.5"
+            let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.5.0"
             let result: [String: Any] = [
                 "protocolVersion": "2025-03-26",
                 "capabilities": [
@@ -289,6 +291,28 @@ public final class MCPHandler {
                 }
                 let profile = nonEmptyString(args["profile"])
                 let outcome = try delegate.mcpSetVPN(enabled: enabled, profile: profile)
+                return toolJSON(outcome)
+
+            case "snatch_import_vpn_config":
+                guard let path = nonEmptyString(args["path"]) else {
+                    return toolError("Missing required string parameter 'path' (.conf or .zip file path)")
+                }
+                let entry = nonEmptyString(args["entry"]) ?? nonEmptyString(args["relay"])
+                let profileName = nonEmptyString(args["name"])
+                let activate = (args["activate"] as? Bool) ?? false
+                let outcome = try delegate.mcpImportVPNConfig(
+                    path: path,
+                    entry: entry,
+                    name: profileName,
+                    activate: activate
+                )
+                return toolJSON(outcome)
+
+            case "snatch_remove_vpn_config":
+                guard let profile = nonEmptyString(args["profile"]) else {
+                    return toolError("Missing required string parameter 'profile'")
+                }
+                let outcome = try delegate.mcpRemoveVPNConfig(profile: profile)
                 return toolJSON(outcome)
 
             case "snatch_dns_subscriptions":
@@ -560,16 +584,43 @@ public final class MCPHandler {
         ],
         [
             "name": "snatch_set_vpn",
-            "description": "Connect, disconnect, or switch a local WireGuard VPN profile auto-discovered from /opt/homebrew/etc/wireguard, /usr/local/etc/wireguard, or /etc/wireguard. Requires wg-quick (`brew install wireguard-tools`); strip `DNS = ...` lines (or use the bundled patch-mullvad-wg.py helper) so Snatch DoH and Tailscale MagicDNS keep working. Fails closed without passwordless sudo (don't add sudoers for wg-quick; users toggle VPN from Snatch's menu bar).",
+            "description": "Connect, disconnect, or switch Snatch's built-in native WireGuard VPN tunnel (NEPacketTunnelProvider with embedded wireguard-go). No Homebrew, wg-quick, or sudo required. Works seamlessly alongside Tailscale and Snatch Encrypted DNS. Import a .conf or .zip first with snatch_import_vpn_config.",
             "inputSchema": [
                 "type": "object",
                 "properties": [
                     "enabled": ["type": "boolean", "description": "true to connect the WireGuard tunnel, false to disconnect"],
-                    "profile": ["type": "string", "description": "Optional WireGuard profile name (e.g. mullvad-zrh); defaults to the active or first discovered profile"]
+                    "profile": ["type": "string", "description": "Optional imported WireGuard profile name (e.g. ch-zrh-wg-001); defaults to the active or first imported profile"]
                 ],
                 "required": ["enabled"]
             ],
             "annotations": ["readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false]
+        ],
+        [
+            "name": "snatch_import_vpn_config",
+            "description": "Import a WireGuard .conf file or provider .zip archive (e.g. Mullvad download) directly into Snatch's native WireGuard VPN (~/.config/snatch/vpn/, mode 0600). Automatically strips DNS lines (keeping Snatch Encrypted DNS + Tailscale MagicDNS active) and all shell hooks (PreUp/PostUp/PreDown/PostDown), validates keys, and never exposes private keys. Optionally activates the tunnel immediately.",
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "path": ["type": "string", "description": "Path to a WireGuard .conf or .zip file (e.g. ~/Downloads/mullvad_wireguard_mac_ch_all.zip)"],
+                    "entry": ["type": "string", "description": "Optional relay/config filename inside a .zip archive (e.g. ch-zrh-wg-001 or ch-zrh); defaults to the first relay in the archive"],
+                    "name": ["type": "string", "description": "Optional custom profile name to save as (defaults to the config filename)"],
+                    "activate": ["type": "boolean", "description": "Optional: true to immediately connect the imported profile (default: false)"]
+                ],
+                "required": ["path"]
+            ],
+            "annotations": ["readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false]
+        ],
+        [
+            "name": "snatch_remove_vpn_config",
+            "description": "Remove an imported WireGuard VPN profile from Snatch (~/.config/snatch/vpn/). Disconnects first if currently active.",
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "profile": ["type": "string", "description": "Name of the imported WireGuard profile to remove"]
+                ],
+                "required": ["profile"]
+            ],
+            "annotations": ["readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false]
         ],
         [
             "name": "snatch_dns_subscriptions",
@@ -589,18 +640,16 @@ public final class MCPHandler {
     ]
 
     public static func serverInstructions() -> String {
-        let wgHelper = Bundle.main.url(forResource: "patch-mullvad-wg", withExtension: "py")?.path
-            ?? "/Applications/Snatch.app/Contents/Resources/patch-mullvad-wg.py"
         let lsHelper = Bundle.main.url(forResource: "import-littlesnitch", withExtension: "py")?.path
             ?? "/Applications/Snatch.app/Contents/Resources/import-littlesnitch.py"
         return """
-        Snatch controls a local macOS application firewall, encrypted DNS proxy, and optional WireGuard VPN.
+        Snatch controls a local macOS application firewall, encrypted DNS proxy, and built-in native WireGuard VPN.
 
         WireGuard VPN setup (if the user asks):
-        1. Install wg-quick with `brew install wireguard-tools`.
-        2. Put a standard WireGuard .conf file (mode 0600) in `/opt/homebrew/etc/wireguard/`, `/usr/local/etc/wireguard/`, or `/etc/wireguard/`.
-        3. Remove any `DNS = ...` line from the .conf so Snatch's encrypted DoH/DoT proxy and Tailscale MagicDNS keep working. You can run the bundled helper `python3 \(wgHelper) <input.conf|zip> [output.conf]` to strip DNS, add PersistentKeepalive, and write mode 0600 without printing private keys.
-        4. Security: don't print WireGuard private keys, and don't add a passwordless sudoers rule for wg-quick (config files can run root PreUp/PostUp hooks). Have the user toggle the VPN in Snatch's menu bar, which prompts for Touch ID or admin password.
+        1. Snatch has a built-in native WireGuard tunnel (embedded wireguard-go inside its System Extension) — no Homebrew, wg-quick, or sudo is needed.
+        2. Never read, open, or print any WireGuard .conf file or private key directly. Instead, pass the downloaded .conf or .zip path (e.g. from ~/Downloads) straight to `snatch_import_vpn_config(path: ..., entry: ..., activate: true)`.
+        3. Snatch automatically strips `DNS =` and shell hooks, stores the sanitized profile in `~/.config/snatch/vpn/` (mode 0600), excludes LAN & Tailscale (`100.64.0.0/10`) routes natively, and keeps Snatch Encrypted DNS + Tailscale MagicDNS working together.
+        4. The very first time a native tunnel connects on a Mac, macOS shows a one-time "Allow Snatch to add VPN configurations" dialog; after clicking Allow, all future toggles and `snatch_set_vpn` calls work with zero prompts.
 
         Little Snitch 6 import (if the user asks):
         Export with `sudo littlesnitch export-model > /tmp/ls-model.json`, import with `python3 \(lsHelper) /tmp/ls-model.json`, remove `/tmp/ls-model.json`, and call `snatch_reload_rules`.

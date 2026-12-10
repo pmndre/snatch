@@ -238,8 +238,7 @@ final class SnatchCoreTests: XCTestCase {
         let serverInfo = try XCTUnwrap(initResult["serverInfo"] as? [String: Any])
         XCTAssertEqual(serverInfo["name"] as? String, "snatch")
         let instructions = try XCTUnwrap(initResult["instructions"] as? String)
-        XCTAssertTrue(instructions.contains("brew install wireguard-tools"))
-        XCTAssertTrue(instructions.contains("patch-mullvad-wg.py"))
+        XCTAssertTrue(instructions.contains("snatch_import_vpn_config"))
         XCTAssertTrue(instructions.contains("import-littlesnitch.py"))
 
         let listReq = Data(#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#.utf8)
@@ -247,9 +246,11 @@ final class SnatchCoreTests: XCTestCase {
         let listResp = try XCTUnwrap(JSONSerialization.jsonObject(with: listRespData) as? [String: Any])
         let listResult = try XCTUnwrap(listResp["result"] as? [String: Any])
         let tools = try XCTUnwrap(listResult["tools"] as? [[String: Any]])
-        XCTAssertEqual(tools.count, 16)
+        XCTAssertEqual(tools.count, 18)
         let names = Set(tools.compactMap { $0["name"] as? String })
         XCTAssertTrue(names.contains("snatch_set_vpn"))
+        XCTAssertTrue(names.contains("snatch_import_vpn_config"))
+        XCTAssertTrue(names.contains("snatch_remove_vpn_config"))
         XCTAssertTrue(names.contains("snatch_dns_subscriptions"))
 
         // Notification returns nil (no JSON-RPC response)
@@ -972,6 +973,8 @@ final class SnatchCoreTests: XCTestCase {
             func mcpSetMode(_ m: FirewallMode) throws -> SnatchConfig { SnatchConfig() }
             func mcpReloadRules() -> [String: Any] { [:] }
             func mcpSetVPN(enabled: Bool, profile: String?) throws -> [String: Any] { [:] }
+            func mcpImportVPNConfig(path: String, entry: String?, name: String?, activate: Bool) throws -> [String: Any] { [:] }
+            func mcpRemoveVPNConfig(profile: String) throws -> [String: Any] { [:] }
             func mcpDNSSubscriptions(action: String, id: String?, name: String?, url: String?) throws -> [String: Any] { [:] }
         }
         let stub = Stub()
@@ -1199,20 +1202,136 @@ final class SnatchCoreTests: XCTestCase {
         XCTAssertEqual(first, third)
     }
 
-    func testWireGuardPerformToggleDoesNotDeadlockOnWGQuickPath() {
-        let manager = WireGuardManager()
-        // Calling setEnabledSync enters performToggle() which acquires stateLock and
-        // immediately reads wgQuickPath. Regression test against re-entrant lock deadlock.
-        let done = expectation(description: "performToggle completes without deadlock")
+    func testWireGuardConfigParserSanitizesAndRedactsKeys() throws {
+        let privKey = Data((0..<32).map { UInt8($0 + 1) }).base64EncodedString()
+        let pubKey = Data((0..<32).map { UInt8($0 + 65) }).base64EncodedString()
+
+        let rawConf = """
+        # Mullvad Zurich config
+        [Interface]
+        PrivateKey = \(privKey)
+        Address = 10.66.1.2/32, fc00:bbbb:bbbb:bb01::1/128
+        DNS = 10.64.0.1
+        PostUp = echo should_be_stripped
+        PreDown = echo also_stripped
+        MTU = 1380
+
+        [Peer]
+        PublicKey = \(pubKey)
+        AllowedIPs = 0.0.0.0/0, ::/0
+        Endpoint = 193.32.127.66:51820
+        """
+
+        let parsed = try WireGuardConfigParser.parse(rawConf)
+        XCTAssertTrue(parsed.strippedDNS)
+        XCTAssertTrue(parsed.strippedScripts)
+        XCTAssertEqual(parsed.effectiveMTU, 1380)
+        XCTAssertEqual(parsed.interface.addresses.map(\.stringValue), ["10.66.1.2/32", "fc00:bbbb:bbbb:bb01::1/128"])
+        XCTAssertEqual(parsed.peers.count, 1)
+        XCTAssertEqual(parsed.peers[0].endpointHost, "193.32.127.66")
+        XCTAssertEqual(parsed.peers[0].endpointPort, 51820)
+        XCTAssertEqual(parsed.peers[0].persistentKeepalive, 25)
+
+        // Private key must NEVER appear in String(describing:) or metadata.
+        XCTAssertFalse(String(describing: parsed).contains(privKey))
+        let meta = parsed.metadata(name: "mullvad-zrh")
+        let metaJSON = String(data: try JSONSerialization.data(withJSONObject: meta.toDictionary()), encoding: .utf8) ?? ""
+        XCTAssertFalse(metaJSON.contains(privKey))
+        XCTAssertFalse(metaJSON.contains(parsed.interface.privateKeyHex))
+
+        // Sanitized .conf must strip DNS & shell hooks while preserving keys & keepalive.
+        let sanitized = parsed.toSanitizedConfString()
+        XCTAssertFalse(sanitized.contains("DNS ="))
+        XCTAssertFalse(sanitized.contains("PostUp"))
+        XCTAssertFalse(sanitized.contains("PreDown"))
+        XCTAssertTrue(sanitized.contains("PersistentKeepalive = 25"))
+        XCTAssertTrue(sanitized.contains("PrivateKey = \(privKey)"))
+
+        // UAPI format must contain hex keys, endpoint, allowed IPs, and keepalive.
+        let uapi = parsed.toUAPIConfiguration()
+        XCTAssertTrue(uapi.contains("private_key=\(parsed.interface.privateKeyHex)"))
+        XCTAssertTrue(uapi.contains("public_key=\(parsed.peers[0].publicKeyHex)"))
+        XCTAssertTrue(uapi.contains("endpoint=193.32.127.66:51820"))
+        XCTAssertTrue(uapi.contains("allowed_ip=0.0.0.0/0"))
+        XCTAssertTrue(uapi.contains("allowed_ip=::/0"))
+        XCTAssertTrue(uapi.contains("persistent_keepalive_interval=25"))
+
+        // Invalid private key must be rejected.
+        XCTAssertThrowsError(try WireGuardConfigParser.parse(rawConf.replacingOccurrences(of: privKey, with: "not-a-valid-key")))
+    }
+
+    func testWireGuardZipImportAndManagerLifecycle() throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("snatch-wg-test-\(UUID().uuidString)")
+        let vpnDir = tmpDir.appendingPathComponent("vpn")
+        let srcDir = tmpDir.appendingPathComponent("src")
+        try FileManager.default.createDirectory(at: srcDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let privKey = Data((0..<32).map { UInt8($0 + 10) }).base64EncodedString()
+        let pubKey = Data((0..<32).map { UInt8($0 + 80) }).base64EncodedString()
+        func makeConf(endpoint: String) -> String {
+            """
+            [Interface]
+            PrivateKey = \(privKey)
+            Address = 10.66.1.10/32
+            DNS = 10.64.0.1
+            [Peer]
+            PublicKey = \(pubKey)
+            AllowedIPs = 0.0.0.0/0
+            Endpoint = \(endpoint)
+            """
+        }
+
+        try makeConf(endpoint: "193.32.127.66:51820").write(to: srcDir.appendingPathComponent("ch-zrh-wg-001.conf"), atomically: true, encoding: .utf8)
+        try makeConf(endpoint: "193.32.127.67:51820").write(to: srcDir.appendingPathComponent("de-fra-wg-002.conf"), atomically: true, encoding: .utf8)
+
+        let zipURL = tmpDir.appendingPathComponent("mullvad_wireguard_all.zip")
+        let (zipStatus, _) = WireGuardManager.runProcess(
+            executable: "/usr/bin/zip",
+            arguments: ["-j", zipURL.path, srcDir.appendingPathComponent("ch-zrh-wg-001.conf").path, srcDir.appendingPathComponent("de-fra-wg-002.conf").path]
+        )
+        XCTAssertEqual(zipStatus, 0)
+
+        let manager = WireGuardManager(profilesDirectory: vpnDir, enableSystemTunnel: false)
+        XCTAssertFalse(manager.isAvailable)
+
+        // Import specific relay from .zip
+        let imported = try manager.importConfig(from: zipURL.path, preferredEntry: "de-fra", customName: "mullvad-fra")
+        XCTAssertEqual(imported["imported"] as? Bool, true)
+        XCTAssertEqual(imported["profile"] as? String, "mullvad-fra")
+        XCTAssertEqual(imported["endpoint"] as? String, "193.32.127.67:51820")
+        XCTAssertEqual(imported["stripped_dns"] as? Bool, true)
+
+        // Verify stored file permissions are strictly 0600 and private key is never in statusDictionary
+        let storedPath = vpnDir.appendingPathComponent("mullvad-fra.conf").path
+        let attrs = try FileManager.default.attributesOfItem(atPath: storedPath)
+        XCTAssertEqual((attrs[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+
+        let status = manager.statusDictionary()
+        let statusJSON = String(data: try JSONSerialization.data(withJSONObject: status), encoding: .utf8) ?? ""
+        XCTAssertFalse(statusJSON.contains(privKey))
+        XCTAssertEqual(status["native"] as? Bool, true)
+        XCTAssertEqual(status["available"] as? Bool, true)
+        XCTAssertEqual(status["profiles"] as? [String], ["mullvad-fra"])
+
+        // setEnabledSync with unknown profile fails cleanly without deadlocking
+        let done = expectation(description: "setEnabledSync completes without deadlock")
         DispatchQueue.global().async {
             do {
-                _ = try manager.setEnabledSync(enabled: true, profile: "__nonexistent_profile_for_test__")
+                _ = try manager.setEnabledSync(enabled: true, profile: "__nonexistent__")
+                XCTFail("Expected unknownProfile error")
             } catch {
-                // Expected to throw (.wgQuickNotFound, .noProfilesFound, or .unknownProfile)
+                // Expected
             }
             done.fulfill()
         }
         wait(for: [done], timeout: 2.0)
+
+        // Remove profile
+        let removed = try manager.removeProfile(named: "mullvad-fra")
+        XCTAssertEqual(removed["removed"] as? Bool, true)
+        XCTAssertEqual(removed["profiles"] as? [String], [])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: storedPath))
     }
 
     func testTailscaleMagicDNSPassthroughMatchesTsNetOnlyNotPublicDomains() {
@@ -1227,25 +1346,5 @@ final class SnatchCoreTests: XCTestCase {
         XCTAssertFalse(RuleEngine.isLocalBypassDomain("x.com", bypassSuffixes: defaults.bypassLocalDomains))
         XCTAssertFalse(RuleEngine.isLocalBypassDomain("github.com", bypassSuffixes: defaults.bypassLocalDomains))
         XCTAssertFalse(RuleEngine.isLocalBypassDomain("example.com", bypassSuffixes: defaults.bypassLocalDomains))
-    }
-
-    func testWireGuardTailscaleIfscopeRouteCommandIsSafeForAppleScript() {
-        let up = WireGuardManager.tailscaleIfscopeRouteCommand(action: "up")
-        let down = WireGuardManager.tailscaleIfscopeRouteCommand(action: "down")
-
-        // Must be embedded directly in `do shell script "..."` without escaping surprises.
-        XCTAssertFalse(up.contains("\""))
-        XCTAssertFalse(up.contains("\\"))
-        XCTAssertFalse(down.contains("\""))
-        XCTAssertFalse(down.contains("\\"))
-
-        XCTAssertTrue(up.contains("add -inet default"))
-        XCTAssertTrue(up.contains("add -inet6 default"))
-        XCTAssertTrue(up.contains("-ifscope"))
-        XCTAssertTrue(up.contains("utun*"))
-
-        XCTAssertTrue(down.contains("delete -inet default -ifscope"))
-        XCTAssertTrue(down.contains("delete -inet6 default -ifscope"))
-        XCTAssertTrue(down.contains("utun*"))
     }
 }
