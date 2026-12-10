@@ -49,7 +49,7 @@ public final class MCPHandler {
 
         switch method {
         case "initialize":
-            let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.5.4"
+            let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.5.5"
             let result: [String: Any] = [
                 "protocolVersion": "2025-03-26",
                 "capabilities": [
