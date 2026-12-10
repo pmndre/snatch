@@ -126,9 +126,16 @@ struct MenuBarView: View {
             }
 
             VStack(alignment: .leading, spacing: 1) {
-                Text("Snatch")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(Pmndre.text)
+                HStack(alignment: .firstTextBaseline, spacing: 5) {
+                    Text("Snatch")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(Pmndre.text)
+                    if let version = appVersionString {
+                        Text("v\(version)")
+                            .font(.system(size: 10, weight: .medium, design: .monospaced))
+                            .foregroundStyle(Pmndre.faint)
+                    }
+                }
                 Text(headerSubtitle)
                     .font(.system(size: 11))
                     .foregroundStyle(Pmndre.textMuted)
@@ -142,6 +149,10 @@ struct MenuBarView: View {
                 color: controller.xpcConnected ? Pmndre.brand : Pmndre.warn
             )
         }
+    }
+
+    private var appVersionString: String? {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
     }
 
     private var headerIcon: String {
@@ -693,6 +704,11 @@ struct MenuBarView: View {
                                     controller.removeVPNProfileFromUI(name: current)
                                 }
                             }
+                            if controller.wireGuardManager.profiles.count > 1 {
+                                Button("Remove All (\(controller.wireGuardManager.profiles.count))", role: .destructive) {
+                                    controller.removeAllVPNProfilesFromUI()
+                                }
+                            }
                         } label: {
                             Image(systemName: "plus")
                                 .font(.system(size: 10, weight: .semibold))
@@ -754,22 +770,7 @@ struct MenuBarView: View {
                     }
                 }
 
-                if controller.wireGuardManager.profiles.count > 1 && controller.wireGuardManager.profiles.count <= 3 {
-                    FullWidthOptionalSegmentedControl(
-                        items: controller.wireGuardManager.profiles,
-                        selection: controller.wireGuardManager.profiles.first(where: {
-                            $0.name == (controller.wireGuardManager.activeProfile ?? controller.wireGuardManager.selectedProfile)
-                        }),
-                        title: { $0.name },
-                        onSelect: { profile in
-                            controller.wireGuardManager.selectedProfile = profile.name
-                            if controller.wireGuardManager.isConnected {
-                                controller.setVPNFromUI(enabled: true, profile: profile.name)
-                            }
-                        }
-                    )
-                    .disabled(controller.wireGuardManager.isBusy)
-                } else if controller.wireGuardManager.profiles.count > 3 {
+                if controller.wireGuardManager.profiles.count > 1 {
                     let currentName = controller.wireGuardManager.activeProfile
                         ?? controller.wireGuardManager.selectedProfile
                         ?? controller.wireGuardManager.profiles.first?.name

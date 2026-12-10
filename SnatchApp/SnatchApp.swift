@@ -553,6 +553,15 @@ final class AppController: ObservableObject, SnatchControlDelegate {
         }
     }
 
+    func removeAllVPNProfilesFromUI() {
+        do {
+            try wireGuardManager.removeAllProfiles()
+            config = ruleStore.updateConfig { $0.vpnPreferredProfile = nil }
+        } catch {
+            serverError = "WireGuard: \(error.localizedDescription)"
+        }
+    }
+
     func setLaunchAtLogin(_ enabled: Bool) {
         do {
             if enabled {
