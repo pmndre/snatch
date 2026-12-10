@@ -15,7 +15,7 @@ public protocol SnatchControlDelegate: AnyObject {
     func mcpSetMode(_ mode: FirewallMode) throws -> SnatchConfig
     func mcpReloadRules() -> [String: Any]
     func mcpSetVPN(enabled: Bool, profile: String?) throws -> [String: Any]
-    func mcpImportVPNConfig(path: String, entry: String?, name: String?, activate: Bool) throws -> [String: Any]
+    func mcpImportVPNConfig(path: String, entry: String?, name: String?, activate: Bool, importAll: Bool) throws -> [String: Any]
     func mcpRemoveVPNConfig(profile: String) throws -> [String: Any]
     func mcpDNSSubscriptions(action: String, id: String?, name: String?, url: String?) throws -> [String: Any]
 }
@@ -49,7 +49,7 @@ public final class MCPHandler {
 
         switch method {
         case "initialize":
-            let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.5.0"
+            let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.5.1"
             let result: [String: Any] = [
                 "protocolVersion": "2025-03-26",
                 "capabilities": [
@@ -300,11 +300,13 @@ public final class MCPHandler {
                 let entry = nonEmptyString(args["entry"]) ?? nonEmptyString(args["relay"])
                 let profileName = nonEmptyString(args["name"])
                 let activate = (args["activate"] as? Bool) ?? false
+                let importAll = (args["import_all"] as? Bool) ?? false
                 let outcome = try delegate.mcpImportVPNConfig(
                     path: path,
                     entry: entry,
                     name: profileName,
-                    activate: activate
+                    activate: activate,
+                    importAll: importAll
                 )
                 return toolJSON(outcome)
 
@@ -604,6 +606,7 @@ public final class MCPHandler {
                     "path": ["type": "string", "description": "Path to a WireGuard .conf or .zip file (e.g. ~/Downloads/mullvad_wireguard_mac_ch_all.zip)"],
                     "entry": ["type": "string", "description": "Optional relay/config filename inside a .zip archive (e.g. ch-zrh-wg-001 or ch-zrh); defaults to the first relay in the archive"],
                     "name": ["type": "string", "description": "Optional custom profile name to save as (defaults to the config filename)"],
+                    "import_all": ["type": "boolean", "description": "Optional: true to import every .conf relay inside a .zip archive so you can switch between endpoints (default: false)"],
                     "activate": ["type": "boolean", "description": "Optional: true to immediately connect the imported profile (default: false)"]
                 ],
                 "required": ["path"]

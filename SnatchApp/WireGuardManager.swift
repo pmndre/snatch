@@ -169,6 +169,42 @@ public final class WireGuardManager: ObservableObject {
         return result
     }
 
+    /// Imports all `.conf` entries from a `.zip` archive (or a single `.conf` file) into
+    /// `~/.config/snatch/vpn/` (mode `0600`), stripping DNS & shell hooks.
+    public func importAllFromZip(at rawPath: String) throws -> [String: Any] {
+        let (_, _, allEntries) = try WireGuardConfigParser.loadFromFile(at: rawPath, preferredEntry: nil)
+        var importedNames: [String] = []
+        for entry in allEntries {
+            let (parsed, sourceEntry, _) = try WireGuardConfigParser.loadFromFile(at: rawPath, preferredEntry: entry)
+            let rawProfileName = ((sourceEntry as NSString).lastPathComponent as NSString).deletingPathExtension
+            let profileName = try WireGuardConfigParser.sanitizeProfileName(rawProfileName)
+            let destURL = profilesDirectory.appendingPathComponent("\(profileName).conf")
+            try WireGuardConfigParser.writePrivateConf(parsed.toSanitizedConfString(), to: destURL)
+            importedNames.append(profileName)
+        }
+        let updatedProfiles = Self.discoverProfiles(in: profilesDirectory)
+        let firstSelected = importedNames.first ?? updatedProfiles.first?.name
+        stateLock.lock()
+        cachedProfiles = updatedProfiles
+        if let firstSelected { cachedSelected = firstSelected }
+        cachedError = nil
+        stateLock.unlock()
+
+        DispatchQueue.main.async {
+            self.profiles = updatedProfiles
+            if let firstSelected { self.selectedProfile = firstSelected }
+            self.lastError = nil
+        }
+
+        return [
+            "imported": true,
+            "imported_count": importedNames.count,
+            "imported_profiles": importedNames,
+            "profile": firstSelected as Any,
+            "profiles": updatedProfiles.map(\.name)
+        ]
+    }
+
     public func removeProfile(named rawName: String) throws -> [String: Any] {
         let profileName = try WireGuardConfigParser.sanitizeProfileName(rawName)
         let targetURL = profilesDirectory.appendingPathComponent("\(profileName).conf")

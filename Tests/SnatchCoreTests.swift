@@ -973,7 +973,7 @@ final class SnatchCoreTests: XCTestCase {
             func mcpSetMode(_ m: FirewallMode) throws -> SnatchConfig { SnatchConfig() }
             func mcpReloadRules() -> [String: Any] { [:] }
             func mcpSetVPN(enabled: Bool, profile: String?) throws -> [String: Any] { [:] }
-            func mcpImportVPNConfig(path: String, entry: String?, name: String?, activate: Bool) throws -> [String: Any] { [:] }
+            func mcpImportVPNConfig(path: String, entry: String?, name: String?, activate: Bool, importAll: Bool) throws -> [String: Any] { [:] }
             func mcpRemoveVPNConfig(profile: String) throws -> [String: Any] { [:] }
             func mcpDNSSubscriptions(action: String, id: String?, name: String?, url: String?) throws -> [String: Any] { [:] }
         }
