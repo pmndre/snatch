@@ -619,7 +619,7 @@ final class AppController: ObservableObject, SnatchControlDelegate {
         python3 "\(wgHelperPath)" ~/Downloads/<mullvad-config>.conf /opt/homebrew/etc/wireguard/<profile>.conf
         ```
         3. **Why this helper is required (do NOT hand-edit a raw Mullvad `.conf`):**
-           - **Strips `DNS =`:** Lets Snatch's Encrypted DNS (DoH/DoT) encrypt public DNS through the WireGuard tunnel while Snatch automatically passes through `*.ts.net` and Tailscale MagicDNS (`100.100.100.100` / `fd7a:115c:a1e0::53`).
+           - **Strips `DNS =`:** Lets Snatch's Encrypted DNS (DoH/DoT) encrypt public DNS through the WireGuard tunnel while Snatch automatically passes `*.ts.net` and single-label hostnames through to Tailscale MagicDNS (`100.100.100.100`).
            - **Preserves `AllowedIPs = 0.0.0.0/0, ::/0` + adds `PersistentKeepalive = 25`:** Keeps full-tunnel routing while Tailscale's more-specific `100.64.0.0/10` and LAN routes stay direct.
            - **Installs macOS `-ifscope` physical-interface route hooks (`PostUp`/`PreDown`):** `wg-quick`'s `0/1` & `128.0/1` split-default routes otherwise break `IP_BOUND_IF` sockets on `en0`, causing Tailscale's `IPNExtension` to fail with `network is unreachable` when starting while WireGuard is up. Snatch's VPN toggle also applies this `-ifscope` fix automatically for any profile toggled from the menu bar.
         4. **Never add passwordless `sudoers` rules for `wg-quick`** (WireGuard configs support root `PreUp`/`PostUp` hooks). Tell me to toggle the VPN profile from Snatch's menu bar UI (which prompts via Touch ID / admin password).

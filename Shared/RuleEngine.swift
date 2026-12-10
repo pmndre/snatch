@@ -160,8 +160,10 @@ public enum RuleEngine {
     public static func isLocalBypassDomain(_ domain: String, bypassSuffixes: [String]) -> Bool {
         let normalized = normalizeDomain(domain)
         guard !normalized.isEmpty else { return false }
-        // Single-label hostnames (e.g. "router", "nas") stay on local resolver
+        // Single-label hostnames (e.g. "router", "nas", "pauls-mac-studio") stay on local/MagicDNS resolver
         if !normalized.contains(".") { return true }
+        // Tailscale MagicDNS names always stay on the local resolver even if an older config.json omitted "ts.net".
+        if normalized == "ts.net" || normalized.hasSuffix(".ts.net") { return true }
         for suffix in bypassSuffixes {
             let cleanSuffix = normalizeDomain(suffix)
             if normalized == cleanSuffix || normalized.hasSuffix(".\(cleanSuffix)") {
@@ -498,18 +500,6 @@ public enum RuleEngine {
 
     public static func isLoopbackIP(_ ip: String) -> Bool {
         ip == "127.0.0.1" || ip == "::1" || ip.hasPrefix("127.") || ip == "::ffff:127.0.0.1"
-    }
-
-    /// Returns true when the target DNS resolver IP is loopback or Tailscale MagicDNS
-    /// (`100.100.100.100` / `fd7a:115c:a1e0::53`). Queries sent explicitly to these
-    /// resolvers should be forwarded locally (after blocklist checks) rather than
-    /// hijacked to public DoH/DoT upstreams.
-    public static func isLocalOrTailscaleDNSResolverIP(_ ip: String) -> Bool {
-        let lower = ip.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if isLoopbackIP(lower) { return true }
-        return lower == "100.100.100.100"
-            || lower == "::ffff:100.100.100.100"
-            || lower == "fd7a:115c:a1e0::53"
     }
 
     public static func normalizeDomain(_ domain: String) -> String {

@@ -1215,24 +1215,18 @@ final class SnatchCoreTests: XCTestCase {
         wait(for: [done], timeout: 2.0)
     }
 
-    func testTailscaleMagicDNSPassthroughAndResolverMatching() {
+    func testTailscaleMagicDNSPassthroughMatchesTsNetOnlyNotPublicDomains() {
         let defaults = DNSConfig()
         XCTAssertTrue(defaults.bypassLocalDomains.contains("ts.net"))
         XCTAssertTrue(RuleEngine.isLocalBypassDomain("mac.tail784ebe.ts.net", bypassSuffixes: defaults.bypassLocalDomains))
         XCTAssertTrue(RuleEngine.isLocalBypassDomain("ts.net", bypassSuffixes: defaults.bypassLocalDomains))
+        // Even an older config.json without "ts.net" in bypassLocalDomains still passes Tailscale MagicDNS names through.
+        XCTAssertTrue(RuleEngine.isLocalBypassDomain("pauls-mac-studio.tail784ebe.ts.net", bypassSuffixes: []))
+        XCTAssertTrue(RuleEngine.isLocalBypassDomain("pauls-mac-studio", bypassSuffixes: []))
+        // Public domains must NEVER bypass Snatch Encrypted DNS (even when macOS targets 100.100.100.100).
+        XCTAssertFalse(RuleEngine.isLocalBypassDomain("x.com", bypassSuffixes: defaults.bypassLocalDomains))
+        XCTAssertFalse(RuleEngine.isLocalBypassDomain("github.com", bypassSuffixes: defaults.bypassLocalDomains))
         XCTAssertFalse(RuleEngine.isLocalBypassDomain("example.com", bypassSuffixes: defaults.bypassLocalDomains))
-
-        XCTAssertTrue(RuleEngine.isLocalOrTailscaleDNSResolverIP("100.100.100.100"))
-        XCTAssertTrue(RuleEngine.isLocalOrTailscaleDNSResolverIP("::ffff:100.100.100.100"))
-        XCTAssertTrue(RuleEngine.isLocalOrTailscaleDNSResolverIP("fd7a:115c:a1e0::53"))
-        XCTAssertTrue(RuleEngine.isLocalOrTailscaleDNSResolverIP("FD7A:115C:A1E0::53"))
-        XCTAssertTrue(RuleEngine.isLocalOrTailscaleDNSResolverIP("127.0.0.1"))
-        XCTAssertTrue(RuleEngine.isLocalOrTailscaleDNSResolverIP("::1"))
-
-        XCTAssertFalse(RuleEngine.isLocalOrTailscaleDNSResolverIP("192.168.1.1"))
-        XCTAssertFalse(RuleEngine.isLocalOrTailscaleDNSResolverIP("9.9.9.9"))
-        XCTAssertFalse(RuleEngine.isLocalOrTailscaleDNSResolverIP("1.1.1.1"))
-        XCTAssertFalse(RuleEngine.isLocalOrTailscaleDNSResolverIP("100.64.0.1"))
     }
 
     func testWireGuardTailscaleIfscopeRouteCommandIsSafeForAppleScript() {
