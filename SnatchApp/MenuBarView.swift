@@ -55,6 +55,7 @@ struct MenuBarView: View {
     @State private var copiedMCPFeedback = false
     @State private var copiedTokenFeedback = false
     @State private var copyHovered = false
+    @State private var getPineHovered = false
     @State private var vpnImportHovered = false
     @State private var blocklistHovered = false
     @State private var moreHovered = false
@@ -802,58 +803,109 @@ struct MenuBarView: View {
             .padding(.horizontal, 11)
             .padding(.vertical, 9)
 
-            // Row 4 (Pine modes only): Pine Agent SSE + Copy Pine Info
-            if controller.config.mode == .smartGuard || controller.config.mode == .askPine {
+            // Row 4 (Pine mode only): Pine Agent SSE + Copy Pine Info, or Get Pine callout if Pine isn't running
+            if controller.config.mode == .smartGuard {
                 cardDivider
 
-                HStack(spacing: 10) {
-                    statusDot(active: controller.sseClientCount > 0, warning: false)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("Pine Agent")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(Pmndre.text)
-                        Text(pineStatusText)
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(Pmndre.textMuted)
+                if controller.isPineRunning || controller.sseClientCount > 0 {
+                    HStack(spacing: 10) {
+                        statusDot(active: controller.sseClientCount > 0, warning: false)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("Pine Agent")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(Pmndre.text)
+                            Text(pineStatusText)
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(Pmndre.textMuted)
+                        }
+                        Spacer()
+                        Button {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(controller.pineSetupInstructions(), forType: .string)
+                            copiedFeedback = true
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                                copiedFeedback = false
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: copiedFeedback ? "checkmark" : "doc.on.doc")
+                                    .font(.system(size: 10, weight: .semibold))
+                                Text(copiedFeedback ? "Copied" : "Copy Pine Info")
+                                    .font(.system(size: 11, weight: .medium))
+                            }
+                            .foregroundStyle(copiedFeedback ? Pmndre.brand : (copyHovered ? Pmndre.text : Pmndre.textMuted))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(
+                                copiedFeedback
+                                    ? Pmndre.brand.opacity(0.14)
+                                    : (copyHovered ? Pmndre.hoverHigh : Pmndre.sunk.opacity(0.65)),
+                                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .strokeBorder(
+                                        copiedFeedback ? Pmndre.brand.opacity(0.35) : Pmndre.line.opacity(0.8),
+                                        lineWidth: 0.5
+                                    )
+                            )
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .onHover { copyHovered = $0 }
                     }
-                    Spacer()
-                    Button {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(controller.pineSetupInstructions(), forType: .string)
-                        copiedFeedback = true
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                            copiedFeedback = false
-                        }
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: copiedFeedback ? "checkmark" : "doc.on.doc")
-                                .font(.system(size: 10, weight: .semibold))
-                            Text(copiedFeedback ? "Copied" : "Copy Pine Info")
-                                .font(.system(size: 11, weight: .medium))
-                        }
-                        .foregroundStyle(copiedFeedback ? Pmndre.brand : (copyHovered ? Pmndre.text : Pmndre.textMuted))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(
-                            copiedFeedback
-                                ? Pmndre.brand.opacity(0.14)
-                                : (copyHovered ? Pmndre.hoverHigh : Pmndre.sunk.opacity(0.65)),
-                            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .strokeBorder(
-                                    copiedFeedback ? Pmndre.brand.opacity(0.35) : Pmndre.line.opacity(0.8),
-                                    lineWidth: 0.5
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 9)
+                } else {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 10) {
+                            statusDot(active: false, warning: true)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text("Pine Agent")
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(Pmndre.text)
+                                Text("Not running")
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(Pmndre.textMuted)
+                            }
+                            Spacer()
+                            Button {
+                                if let url = URL(string: "https://github.com/pmndre/pine/releases") {
+                                    NSWorkspace.shared.open(url)
+                                }
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Text("Get Pine")
+                                        .font(.system(size: 11, weight: .semibold))
+                                    Image(systemName: "arrow.up.right")
+                                        .font(.system(size: 9.5, weight: .semibold))
+                                }
+                                .foregroundStyle(Pmndre.brand)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(
+                                    Pmndre.brand.opacity(getPineHovered ? 0.22 : 0.14),
+                                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
                                 )
-                        )
-                        .contentShape(Rectangle())
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .strokeBorder(Pmndre.brand.opacity(0.38), lineWidth: 0.5)
+                                )
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .onHover { getPineHovered = $0 }
+                        }
+
+                        Text("Pine offers persistent, reactive events that listen and respond to Snatch's emitter.")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(Pmndre.faint)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.leading, 17)
                     }
-                    .buttonStyle(.plain)
-                    .onHover { copyHovered = $0 }
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 9)
                 }
-                .padding(.horizontal, 11)
-                .padding(.vertical, 9)
             }
         }
         .background(Pmndre.surface.opacity(0.68), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -912,7 +964,7 @@ struct MenuBarView: View {
 
     private var pineStatusText: String {
         if controller.sseClientCount == 0 {
-            return controller.config.mode == .askUser ? "Optional · Ask Me active" : "Not connected"
+            return controller.isPineRunning ? "Not connected" : "Not running"
         }
         if controller.sseClientCount == 1 { return "Connected (1 stream)" }
         return "Connected (\(controller.sseClientCount) streams)"

@@ -1347,4 +1347,31 @@ final class SnatchCoreTests: XCTestCase {
         XCTAssertFalse(RuleEngine.isLocalBypassDomain("github.com", bypassSuffixes: defaults.bypassLocalDomains))
         XCTAssertFalse(RuleEngine.isLocalBypassDomain("example.com", bypassSuffixes: defaults.bypassLocalDomains))
     }
+
+    func testPineProcessDetection() {
+        XCTAssertTrue(ProcessInspector.isPineProcess(
+            path: "/Applications/Pine.app/Contents/MacOS/Pine",
+            commandLine: nil
+        ))
+        XCTAssertTrue(ProcessInspector.isPineProcess(
+            path: "/Users/dev/dev/pine/desktop/node_modules/.cache/pine-dev/Pine.app/Contents/MacOS/Electron",
+            commandLine: "/Users/dev/dev/pine/desktop/node_modules/.cache/pine-dev/Pine.app/Contents/MacOS/Electron /Users/dev/dev/pine/desktop"
+        ))
+        XCTAssertTrue(ProcessInspector.isPineProcess(
+            path: "/opt/homebrew/bin/node",
+            commandLine: "/opt/homebrew/bin/node /Users/dev/dev/pine/bin/pine.js service"
+        ))
+        XCTAssertTrue(ProcessInspector.isPineProcess(
+            path: "/usr/local/bin/pine",
+            commandLine: "pine start"
+        ))
+        XCTAssertFalse(ProcessInspector.isPineProcess(
+            path: "/opt/homebrew/bin/node",
+            commandLine: "node /Users/dev/dev/pine-website/node_modules/.bin/vite --port 5173"
+        ))
+        XCTAssertFalse(ProcessInspector.isPineProcess(
+            path: "/System/Volumes/Preboot/Cryptexes/OS/System/Library/PrivateFrameworks/SafariPlatformSupport.framework/Versions/A/XPCServices/com.apple.SafariPlatformSupport.Helper.xpc/Contents/MacOS/com.apple.SafariPlatformSupport.Helper",
+            commandLine: nil
+        ))
+    }
 }

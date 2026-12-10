@@ -20,6 +20,7 @@ final class AppController: ObservableObject, SnatchControlDelegate {
     @Published var stats = ExtensionStats()
     @Published var xpcConnected = false
     @Published var sseClientCount = 0
+    @Published var isPineRunning = false
     @Published var launchAtLogin = false
     @Published var serverError: String?
 
@@ -34,6 +35,7 @@ final class AppController: ObservableObject, SnatchControlDelegate {
     private var statsInFlight = false
     private var statsGeneration = 0
     private let batchQueue = DispatchQueue(label: "dev.drcmda.snatch.batch")
+    private let pineCheckQueue = DispatchQueue(label: "dev.drcmda.snatch.pine-check", qos: .utility)
     private var batchWorkItem: DispatchWorkItem?
     private var lastBatchSentAt: Date = .distantPast
     private var seenAuditPairs = Set<String>()
@@ -204,6 +206,13 @@ final class AppController: ObservableObject, SnatchControlDelegate {
             if self.sseClientCount != count {
                 self.sseClientCount = count
             }
+            if count > 0 {
+                if !self.isPineRunning {
+                    self.isPineRunning = true
+                }
+            } else {
+                self.refreshPineRunningStatus()
+            }
             self.extensionClient.pushAgentConnected(count > 0)
             self.updateAuditDigestTimer(active: count > 0)
             if count > 0 {
@@ -293,6 +302,40 @@ final class AppController: ObservableObject, SnatchControlDelegate {
             }
         }
         blocklistManager.startAutoRefresh()
+        refreshPineRunningStatus()
+    }
+
+    /// Detects whether Pine (desktop app or CLI daemon) is running locally so Pine mode
+    /// can show Copy Pine Info when available or link to Pine releases otherwise.
+    func refreshPineRunningStatus() {
+        if sseClientCount > 0 {
+            if !isPineRunning { isPineRunning = true }
+            return
+        }
+        let appRunning = NSWorkspace.shared.runningApplications.contains { app in
+            if let bid = app.bundleIdentifier?.lowercased(),
+               bid == "dev.pine.desktop" || bid.hasPrefix("dev.pine.desktop.") {
+                return true
+            }
+            if app.bundleURL?.lastPathComponent.lowercased() == "pine.app" {
+                return true
+            }
+            return false
+        }
+        if appRunning {
+            if !isPineRunning { isPineRunning = true }
+            return
+        }
+        pineCheckQueue.async { [weak self] in
+            let daemonRunning = ProcessInspector.isPineDaemonRunning()
+            DispatchQueue.main.async {
+                guard let self else { return }
+                let resolved = self.sseClientCount > 0 || daemonRunning
+                if self.isPineRunning != resolved {
+                    self.isPineRunning = resolved
+                }
+            }
+        }
     }
 
     /// Runs lightweight stats + WireGuard polling only while the menu bar popover
@@ -306,9 +349,13 @@ final class AppController: ObservableObject, SnatchControlDelegate {
         if visible {
             refreshStats()
             wireGuardManager.refresh()
+            refreshPineRunningStatus()
             popoverRefreshTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
                 self?.refreshStats()
                 self?.wireGuardManager.refresh()
+                if self?.config.mode == .smartGuard {
+                    self?.refreshPineRunningStatus()
+                }
             }
         }
     }
@@ -457,6 +504,9 @@ final class AppController: ObservableObject, SnatchControlDelegate {
         if let updated = try? ruleStore.setMode(mode, viaMCP: false) {
             config = updated
             syncExtensionState()
+            if mode == .smartGuard {
+                refreshPineRunningStatus()
+            }
             struct ModeEvent: Encodable { let mode: String }
             httpServer.broadcastEvent(name: "mode_changed", payload: ModeEvent(mode: mode.rawValue))
         }
