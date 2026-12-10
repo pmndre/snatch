@@ -171,17 +171,74 @@ public final class WireGuardManager: ObservableObject {
 
     /// Imports all `.conf` entries from a `.zip` archive (or a single `.conf` file) into
     /// `~/.config/snatch/vpn/` (mode `0600`), stripping DNS & shell hooks.
+    /// Extracts the zip once into a private `0700` temporary directory for fast O(N) import.
     public func importAllFromZip(at rawPath: String) throws -> [String: Any] {
-        let (_, _, allEntries) = try WireGuardConfigParser.loadFromFile(at: rawPath, preferredEntry: nil)
+        let expanded = (rawPath as NSString).expandingTildeInPath
+        let sourceURL = URL(fileURLWithPath: expanded).standardizedFileURL
+        guard FileManager.default.fileExists(atPath: sourceURL.path) else {
+            throw WireGuardConfigError.fileNotFound(sourceURL.path)
+        }
+
+        if sourceURL.pathExtension.lowercased() != "zip" {
+            let single = try importConfig(from: sourceURL.path)
+            let name = single["profile"] as? String
+            return [
+                "imported": true,
+                "imported_count": name == nil ? 0 : 1,
+                "imported_profiles": name.map { [$0] } ?? [],
+                "profile": name as Any,
+                "profiles": single["profiles"] ?? []
+            ]
+        }
+
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("snatch-wg-import-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: tmpDir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let (code, output) = Self.runProcess(
+            executable: "/usr/bin/unzip",
+            arguments: ["-q", "-j", "-o", sourceURL.path, "*.conf", "-d", tmpDir.path],
+            timeout: 30
+        )
+        // unzip exit code 0 = ok, 1 = non-fatal warnings, 11 = no matching files
+        guard code == 0 || code == 1 else {
+            if code == 11 {
+                throw WireGuardConfigError.noConfigInArchive
+            }
+            throw WireGuardConfigError.invalidArchive(output.isEmpty ? "unzip exited with status \(code)" : output)
+        }
+
+        let extracted = (try? FileManager.default.contentsOfDirectory(at: tmpDir, includingPropertiesForKeys: nil)) ?? []
+        let confFiles = extracted
+            .filter { $0.pathExtension.lowercased() == "conf" && !$0.lastPathComponent.hasPrefix("._") }
+            .sorted { $0.lastPathComponent.localizedCaseInsensitiveCompare($1.lastPathComponent) == .orderedAscending }
+        guard !confFiles.isEmpty else {
+            throw WireGuardConfigError.noConfigInArchive
+        }
+
         var importedNames: [String] = []
-        for entry in allEntries {
-            let (parsed, sourceEntry, _) = try WireGuardConfigParser.loadFromFile(at: rawPath, preferredEntry: entry)
-            let rawProfileName = ((sourceEntry as NSString).lastPathComponent as NSString).deletingPathExtension
-            let profileName = try WireGuardConfigParser.sanitizeProfileName(rawProfileName)
+        for fileURL in confFiles {
+            guard let text = try? String(contentsOf: fileURL, encoding: .utf8),
+                  let parsed = try? WireGuardConfigParser.parse(text) else {
+                continue
+            }
+            let rawProfileName = fileURL.deletingPathExtension().lastPathComponent
+            guard let profileName = try? WireGuardConfigParser.sanitizeProfileName(rawProfileName) else {
+                continue
+            }
             let destURL = profilesDirectory.appendingPathComponent("\(profileName).conf")
             try WireGuardConfigParser.writePrivateConf(parsed.toSanitizedConfString(), to: destURL)
             importedNames.append(profileName)
         }
+        guard !importedNames.isEmpty else {
+            throw WireGuardConfigError.noConfigInArchive
+        }
+
         let updatedProfiles = Self.discoverProfiles(in: profilesDirectory)
         let firstSelected = importedNames.first ?? updatedProfiles.first?.name
         stateLock.lock()
@@ -203,6 +260,63 @@ public final class WireGuardManager: ObservableObject {
             "profile": firstSelected as Any,
             "profiles": updatedProfiles.map(\.name)
         ]
+    }
+
+    /// Async UI helper: imports a `.conf` or `.zip` on `workQueue` so the main thread never stalls.
+    public func importFromUI(
+        path: String,
+        importAll: Bool,
+        completion: @escaping (Result<[String: Any], Error>) -> Void
+    ) {
+        DispatchQueue.main.async { self.isBusy = true }
+        workQueue.async { [weak self] in
+            guard let self else { return }
+            defer { DispatchQueue.main.async { self.isBusy = false } }
+            do {
+                let result = importAll
+                    ? try self.importAllFromZip(at: path)
+                    : try self.importConfig(from: path)
+                DispatchQueue.main.async { completion(.success(result)) }
+            } catch {
+                self.setError(error.localizedDescription)
+                DispatchQueue.main.async { completion(.failure(error)) }
+            }
+        }
+    }
+
+    /// Async UI helper: disconnects (if active) and removes a profile on `workQueue` without blocking the main thread.
+    public func removeProfileFromUI(
+        named rawName: String,
+        completion: @escaping (Result<[String: Any], Error>) -> Void
+    ) {
+        DispatchQueue.main.async { self.isBusy = true }
+        workQueue.async { [weak self] in
+            guard let self else { return }
+            defer { DispatchQueue.main.async { self.isBusy = false } }
+            do {
+                let result = try self.removeProfile(named: rawName)
+                DispatchQueue.main.async { completion(.success(result)) }
+            } catch {
+                self.setError(error.localizedDescription)
+                DispatchQueue.main.async { completion(.failure(error)) }
+            }
+        }
+    }
+
+    /// Async UI helper: disconnects (if active) and removes all profiles on `workQueue` without blocking the main thread.
+    public func removeAllProfilesFromUI(completion: @escaping (Result<Void, Error>) -> Void) {
+        DispatchQueue.main.async { self.isBusy = true }
+        workQueue.async { [weak self] in
+            guard let self else { return }
+            defer { DispatchQueue.main.async { self.isBusy = false } }
+            do {
+                try self.removeAllProfiles()
+                DispatchQueue.main.async { completion(.success(())) }
+            } catch {
+                self.setError(error.localizedDescription)
+                DispatchQueue.main.async { completion(.failure(error)) }
+            }
+        }
     }
 
     public func removeProfile(named rawName: String) throws -> [String: Any] {
