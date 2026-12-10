@@ -504,61 +504,84 @@ final class AppController: ObservableObject, SnatchControlDelegate {
         NSApp.activate(ignoringOtherApps: true)
         guard panel.runModal() == .OK, let url = panel.url else { return }
 
-        do {
-            let result: [String: Any]
-            if url.pathExtension.lowercased() == "zip" {
-                let (_, firstEntry, allEntries) = try WireGuardConfigParser.loadFromFile(at: url.path)
-                if allEntries.count > 1 {
-                    let firstName = ((firstEntry as NSString).lastPathComponent as NSString).deletingPathExtension
-                    let prompt = NSAlert()
-                    prompt.alertStyle = .informational
-                    prompt.messageText = "Import WireGuard Profiles"
-                    prompt.informativeText = "This archive contains \(allEntries.count) WireGuard endpoints. Import all of them so you can switch relays in Snatch, or just \(firstName)?"
-                    prompt.addButton(withTitle: "Import All (\(allEntries.count))")
-                    prompt.addButton(withTitle: "Import Only \(firstName)")
-                    prompt.addButton(withTitle: "Cancel")
-                    let choice = prompt.runModal()
-                    if choice == .alertThirdButtonReturn { return }
-                    if choice == .alertFirstButtonReturn {
-                        result = try wireGuardManager.importAllFromZip(at: url.path)
-                    } else {
-                        result = try wireGuardManager.importConfig(from: url.path)
+        let runImport: (Bool) -> Void = { [weak self] importAll in
+            guard let self else { return }
+            self.wireGuardManager.importFromUI(path: url.path, importAll: importAll) { [weak self] outcome in
+                guard let self else { return }
+                switch outcome {
+                case .success(let result):
+                    if let profile = result["profile"] as? String {
+                        self.config = self.ruleStore.updateConfig { $0.vpnPreferredProfile = profile }
                     }
-                } else {
-                    result = try wireGuardManager.importConfig(from: url.path)
+                case .failure(let error):
+                    let alert = NSAlert()
+                    alert.alertStyle = .warning
+                    alert.messageText = "Could not import WireGuard config"
+                    alert.informativeText = error.localizedDescription
+                    alert.runModal()
                 }
-            } else {
-                result = try wireGuardManager.importConfig(from: url.path)
             }
-            if let profile = result["profile"] as? String {
-                config = ruleStore.updateConfig { $0.vpnPreferredProfile = profile }
+        }
+
+        if url.pathExtension.lowercased() == "zip" {
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    let (_, firstEntry, allEntries) = try WireGuardConfigParser.loadFromFile(at: url.path)
+                    DispatchQueue.main.async {
+                        if allEntries.count > 1 {
+                            let firstName = ((firstEntry as NSString).lastPathComponent as NSString).deletingPathExtension
+                            let prompt = NSAlert()
+                            prompt.alertStyle = .informational
+                            prompt.messageText = "Import WireGuard Profiles"
+                            prompt.informativeText = "This archive contains \(allEntries.count) WireGuard endpoints. Import all of them so you can switch relays in Snatch, or just \(firstName)?"
+                            prompt.addButton(withTitle: "Import All (\(allEntries.count))")
+                            prompt.addButton(withTitle: "Import Only \(firstName)")
+                            prompt.addButton(withTitle: "Cancel")
+                            let choice = prompt.runModal()
+                            if choice == .alertThirdButtonReturn { return }
+                            runImport(choice == .alertFirstButtonReturn)
+                        } else {
+                            runImport(false)
+                        }
+                    }
+                } catch {
+                    DispatchQueue.main.async {
+                        let alert = NSAlert()
+                        alert.alertStyle = .warning
+                        alert.messageText = "Could not import WireGuard config"
+                        alert.informativeText = error.localizedDescription
+                        alert.runModal()
+                    }
+                }
             }
-        } catch {
-            let alert = NSAlert()
-            alert.alertStyle = .warning
-            alert.messageText = "Could not import WireGuard config"
-            alert.informativeText = error.localizedDescription
-            alert.runModal()
+        } else {
+            runImport(false)
         }
     }
 
     func removeVPNProfileFromUI(name: String) {
-        do {
-            _ = try wireGuardManager.removeProfile(named: name)
-            if config.vpnPreferredProfile == name {
-                config = ruleStore.updateConfig { $0.vpnPreferredProfile = wireGuardManager.selectedProfile }
+        wireGuardManager.removeProfileFromUI(named: name) { [weak self] outcome in
+            guard let self else { return }
+            switch outcome {
+            case .success:
+                if self.config.vpnPreferredProfile == name {
+                    self.config = self.ruleStore.updateConfig { $0.vpnPreferredProfile = self.wireGuardManager.selectedProfile }
+                }
+            case .failure(let error):
+                self.serverError = "WireGuard: \(error.localizedDescription)"
             }
-        } catch {
-            serverError = "WireGuard: \(error.localizedDescription)"
         }
     }
 
     func removeAllVPNProfilesFromUI() {
-        do {
-            try wireGuardManager.removeAllProfiles()
-            config = ruleStore.updateConfig { $0.vpnPreferredProfile = nil }
-        } catch {
-            serverError = "WireGuard: \(error.localizedDescription)"
+        wireGuardManager.removeAllProfilesFromUI { [weak self] outcome in
+            guard let self else { return }
+            switch outcome {
+            case .success:
+                self.config = self.ruleStore.updateConfig { $0.vpnPreferredProfile = nil }
+            case .failure(let error):
+                self.serverError = "WireGuard: \(error.localizedDescription)"
+            }
         }
     }
 

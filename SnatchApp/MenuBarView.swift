@@ -686,45 +686,10 @@ struct MenuBarView: View {
                     }
                     Spacer()
                     if controller.wireGuardManager.isAvailable {
-                        Menu {
-                            Button("Import .conf or .zip…") {
-                                controller.importVPNConfigFromUI()
-                            }
-                            if let current = controller.wireGuardManager.activeProfile ?? controller.wireGuardManager.selectedProfile {
-                                Divider()
-                                Button("Remove \"\(current)\"", role: .destructive) {
-                                    controller.removeVPNProfileFromUI(name: current)
-                                }
-                            }
-                            if controller.wireGuardManager.profiles.count > 1 {
-                                Button("Remove All (\(controller.wireGuardManager.profiles.count))", role: .destructive) {
-                                    controller.removeAllVPNProfilesFromUI()
-                                }
-                            }
-                        } label: {
-                            Image(systemName: "plus")
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundStyle(vpnImportHovered ? Pmndre.text : Pmndre.textMuted)
-                                .frame(width: 22, height: 20)
-                                .background(
-                                    vpnImportHovered ? Pmndre.hoverHigh : Pmndre.sunk.opacity(0.65),
-                                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                )
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                        .strokeBorder(Pmndre.line.opacity(0.8), lineWidth: 0.5)
-                                )
-                        }
-                        .menuStyle(.borderlessButton)
-                        .menuIndicator(.hidden)
-                        .fixedSize()
-                        .onHover { vpnImportHovered = $0 }
-                        .help("Import or manage WireGuard profiles")
-
                         if controller.wireGuardManager.isBusy {
                             ProgressView()
                                 .controlSize(.small)
-                                .scaleEffect(0.7)
+                                .scaleEffect(0.65)
                         }
                         Toggle("", isOn: Binding(
                             get: { controller.wireGuardManager.isConnected },
@@ -762,15 +727,21 @@ struct MenuBarView: View {
                     }
                 }
 
-                if controller.wireGuardManager.profiles.count > 1 {
+                // Compact Endpoints bar inside WireGuard VPN (matches Blocklists bar above)
+                if controller.wireGuardManager.isAvailable {
+                    let count = controller.wireGuardManager.profiles.count
                     let currentName = controller.wireGuardManager.activeProfile
                         ?? controller.wireGuardManager.selectedProfile
                         ?? controller.wireGuardManager.profiles.first?.name
                         ?? ""
                     HStack(spacing: 6) {
-                        Text("Endpoint")
+                        Image(systemName: "network")
+                            .font(.system(size: 9.5))
+                            .foregroundStyle(Pmndre.faint)
+                        Text(count == 1 ? "1 endpoint configured" : "\(count) endpoints available")
                             .font(.system(size: 10.5))
                             .foregroundStyle(Pmndre.textMuted)
+                            .lineLimit(1)
                         Spacer()
                         Menu {
                             ForEach(controller.wireGuardManager.profiles) { profile in
@@ -787,27 +758,44 @@ struct MenuBarView: View {
                                     }
                                 }
                             }
-                        } label: {
-                            HStack(spacing: 4) {
-                                Text("\(currentName) (\(controller.wireGuardManager.profiles.count))")
-                                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                                    .foregroundStyle(Pmndre.text)
-                                    .lineLimit(1)
-                                Image(systemName: "chevron.up.chevron.down")
-                                    .font(.system(size: 9, weight: .semibold))
-                                    .foregroundStyle(Pmndre.textMuted)
+                            Divider()
+                            Button("Import .conf or .zip…") {
+                                controller.importVPNConfigFromUI()
                             }
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(Pmndre.sunk.opacity(0.65), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            if !currentName.isEmpty {
+                                Button("Remove \"\(currentName)\"", role: .destructive) {
+                                    controller.removeVPNProfileFromUI(name: currentName)
+                                }
+                            }
+                            if count > 1 {
+                                Button("Remove All (\(count))", role: .destructive) {
+                                    controller.removeAllVPNProfilesFromUI()
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 3) {
+                                Text("Endpoints")
+                                    .font(.system(size: 10.5, weight: .medium))
+                                Image(systemName: "chevron.up.chevron.down")
+                                    .font(.system(size: 8.5, weight: .semibold))
+                            }
+                            .foregroundStyle(vpnImportHovered ? Pmndre.text : Pmndre.textMuted)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(
+                                vpnImportHovered ? Pmndre.hoverHigh : Pmndre.sunk.opacity(0.65),
+                                in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            )
                             .overlay(
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                RoundedRectangle(cornerRadius: 5, style: .continuous)
                                     .strokeBorder(Pmndre.line.opacity(0.8), lineWidth: 0.5)
                             )
                         }
-                        .menuStyle(.borderlessButton)
+                        .menuStyle(.button)
+                        .buttonStyle(.plain)
                         .menuIndicator(.hidden)
                         .fixedSize()
+                        .onHover { vpnImportHovered = $0 }
                         .disabled(controller.wireGuardManager.isBusy)
                     }
                 }
