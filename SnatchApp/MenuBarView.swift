@@ -126,18 +126,11 @@ struct MenuBarView: View {
             }
 
             VStack(alignment: .leading, spacing: 1) {
-                HStack(alignment: .firstTextBaseline, spacing: 5) {
-                    Text("Snatch")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(Pmndre.text)
-                    if let version = appVersionString {
-                        Text("v\(version)")
-                            .font(.system(size: 10, weight: .medium, design: .monospaced))
-                            .foregroundStyle(Pmndre.faint)
-                    }
-                }
+                Text("Snatch")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(Pmndre.text)
                 Text(headerSubtitle)
-                    .font(.system(size: 11))
+                    .font(.system(size: 10.5, design: .monospaced))
                     .foregroundStyle(Pmndre.textMuted)
                     .lineLimit(1)
             }
@@ -170,17 +163,16 @@ struct MenuBarView: View {
     }
 
     private var headerSubtitle: String {
+        let ver = appVersionString.map { "v\($0)" } ?? ""
         if !controller.xpcConnected {
-            return "Extension not connected"
-        }
-        if controller.config.mode == .allowAll {
-            return "Firewall bypassed"
+            return ver.isEmpty ? "Extension not connected" : "\(ver) · Extension not connected"
         }
         if !controller.pendingFlows.isEmpty {
             let n = controller.pendingFlows.count
-            return "\(n) pending \(n == 1 ? "decision" : "decisions")"
+            let pending = "\(n) pending \(n == 1 ? "decision" : "decisions")"
+            return ver.isEmpty ? pending : "\(ver) · \(pending)"
         }
-        return controller.config.mode.displayName
+        return ver
     }
 
     // MARK: - Notices & Activation
