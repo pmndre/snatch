@@ -1,4 +1,9 @@
-# Snatch
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/logo-dark.svg">
+    <img src="docs/images/logo-light.svg" alt="Snatch" width="480">
+  </picture>
+</h1>
 
 Snatch is a macOS application firewall, encrypted DNS proxy, and optional WireGuard VPN controller built for AI agents.
 

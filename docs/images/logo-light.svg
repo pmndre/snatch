@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 5400 800" width="5400" height="800" fill="none" role="img" aria-label="SNATCH">
+<rect x="280" y="0" width="240" height="240" fill="black" fill-opacity="0.33"/>
+<rect x="560" y="0" width="240" height="240" fill="black" fill-opacity="0.33"/>
+<rect x="0" y="280" width="240" height="240" fill="black" fill-opacity="0.33"/>
+<rect x="280" y="560" width="240" height="240" fill="black" fill-opacity="0.33"/>
+<path fill-rule="evenodd" clip-rule="evenodd" d="M560 280H280V520H560V800H800V280H560Z" fill="black"/>
+<rect x="920" y="280" width="240" height="240" fill="black" fill-opacity="0.33"/>
+<rect x="920" y="560" width="240" height="240" fill="black" fill-opacity="0.33"/>
+<rect x="1480" y="560" width="240" height="240" fill="black" fill-opacity="0.33"/>
+<path fill-rule="evenodd" clip-rule="evenodd" d="M1480 0H1200V240H1480V520H1720V0H1480Z" fill="black"/>
+<rect x="1840" y="280" width="240" height="240" fill="black" fill-opacity="0.33"/>
+<rect x="1840" y="560" width="240" height="240" fill="black" fill-opacity="0.33"/>
+<rect x="2120" y="280" width="240" height="240" fill="black" fill-opacity="0.33"/>
+<rect x="2400" y="560" width="240" height="240" fill="black" fill-opacity="0.33"/>
+<path fill-rule="evenodd" clip-rule="evenodd" d="M2400 0H2120V240H2400V520H2640V0H2400Z" fill="black"/>
+<rect x="2760" y="0" width="240" height="240" fill="black" fill-opacity="0.33"/>
+<rect x="3040" y="560" width="240" height="240" fill="black" fill-opacity="0.33"/>
+<path fill-rule="evenodd" clip-rule="evenodd" d="M3040 0H3560V240H3280V520H3040V0Z" fill="black"/>
+<rect x="3960" y="0" width="240" height="240" fill="black" fill-opacity="0.33"/>
+<rect x="4240" y="0" width="240" height="240" fill="black" fill-opacity="0.33"/>
+<rect x="4240" y="560" width="240" height="240" fill="black" fill-opacity="0.33"/>
+<path fill-rule="evenodd" clip-rule="evenodd" d="M3680 280H3920V560H4200V800H3680V280Z" fill="black"/>
+<rect x="4600" y="560" width="240" height="240" fill="black" fill-opacity="0.33"/>
+<rect x="5160" y="0" width="240" height="240" fill="black" fill-opacity="0.33"/>
+<rect x="5160" y="280" width="240" height="240" fill="black" fill-opacity="0.33"/>
+<rect x="5160" y="560" width="240" height="240" fill="black" fill-opacity="0.33"/>
+<path fill-rule="evenodd" clip-rule="evenodd" d="M4600 0H4840V280H5120V520H4600V0Z" fill="black"/>
+</svg>
