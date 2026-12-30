@@ -24,15 +24,14 @@
 
 * { box-sizing: border-box; margin: 0; padding: 0; }
 html, body {
-  min-height: 100%;
-  background: var(--bg);
+  height: 100%;
+  background: var(--side);
   color: var(--text);
   font-family: var(--font-sans);
   font-size: 13px;
   line-height: 1.45;
   -webkit-font-smoothing: antialiased;
-  overflow-x: hidden;
-  overflow-y: auto;
+  overflow: hidden;
 }
 
 button, input, select {
@@ -47,20 +46,17 @@ button {
   cursor: pointer;
 }
 
-/* App Shell — uses document scrolling so trackpad/wheel works natively inside Pine Canvas */
+/* App Shell */
 .app {
-  display: flex;
-  flex-direction: column;
-  min-height: 100vh;
-  width: 100%;
+  display: grid;
+  grid-template-rows: 48px 1fr;
+  height: 100vh;
+  width: 100vw;
+  overflow: hidden;
 }
 
 /* Top Command Bar */
 .topbar {
-  position: sticky;
-  top: 0;
-  z-index: 30;
-  height: 48px;
   display: flex;
   align-items: center;
   gap: 10px;
@@ -213,22 +209,21 @@ button {
 .workspace {
   display: grid;
   grid-template-columns: 184px 1fr;
-  flex: 1;
-  min-width: 0;
-  align-items: start;
+  min-height: 0;
+  height: 100%;
+  overflow: hidden;
 }
 
 /* Left Rail */
 .rail {
-  position: sticky;
-  top: 48px;
-  height: calc(100vh - 48px);
   background: var(--side);
   border-right: 1px solid var(--line);
   padding: 10px 8px;
   display: flex;
   flex-direction: column;
   gap: 2px;
+  min-height: 0;
+  height: 100%;
   overflow-y: auto;
 }
 .rail-group {
@@ -302,7 +297,11 @@ button {
 /* Main Content */
 .main {
   background: var(--bg);
-  padding: 16px 18px 40px;
+  min-height: 0;
+  height: 100%;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 16px 18px 36px;
   display: block;
   min-width: 0;
 }
@@ -593,7 +592,8 @@ button {
 
 /* Data Tables */
 .table-wrap {
-  overflow-x: auto;
+  overflow: auto;
+  max-height: min(62vh, 560px);
 }
 table {
   width: 100%;

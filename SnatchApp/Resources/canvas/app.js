@@ -1295,7 +1295,8 @@
 
     if (btn.hasAttribute("data-tab")) {
       ui.tab = btn.getAttribute("data-tab");
-      window.scrollTo(0, 0);
+      const m = document.getElementById("main");
+      if (m) m.scrollTop = 0;
       renderAll();
       return;
     }
