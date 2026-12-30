@@ -68,7 +68,7 @@ Grab the Developer ID signed, Apple-notarized universal build (Apple Silicon + I
 
 ## Connect an Agent or MCP Client
 
-- **Pine:** Click **Copy Pine Info** in the menu bar and paste it into your Pine firewall agent ([PINE_AGENT_SETUP.md](PINE_AGENT_SETUP.md)). The agent won't read `~/.config/snatch/token` directly: it gives you `pbcopy < ~/.config/snatch/token` and opens Pine's native secret dialogs (`add_mcp_server`, `add_source`) so you paste (`⌘V`) yourself.
+- **Pine:** Click **Copy Pine Info** in the menu bar and paste it into your Pine firewall agent ([PINE_AGENT_SETUP.md](PINE_AGENT_SETUP.md)). The agent won't read `~/.config/snatch/token` directly: it gives you `pbcopy < ~/.config/snatch/token`, opens Pine's native secret dialogs (`add_mcp_server`, `add_source`) so you paste (`⌘V`) yourself, and can spin up the bundled interactive **Pine Canvas** dashboard (`/Applications/Snatch.app/Contents/Resources/canvas/`) in one step.
 - **Other MCP clients** (Claude Desktop, Cursor, Claude Code, Codex): **More → Copy MCP Config** copies an `mcpServers` snippet using `/Applications/Snatch.app/Contents/Resources/snatch-mcp-stdio.py` (reads `~/.config/snatch/token` automatically). Streamable HTTP clients can hit `http://127.0.0.1:47717/mcp` with `Authorization: Bearer <token>`.
 
 ## Import Little Snitch 6 Rules

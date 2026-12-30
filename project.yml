@@ -14,7 +14,7 @@ settings:
     MACOSX_DEPLOYMENT_TARGET: "15.0"
     ENABLE_HARDENED_RUNTIME: YES
     GENERATE_INFOPLIST_FILE: NO
-    CURRENT_PROJECT_VERSION: "19"
+    CURRENT_PROJECT_VERSION: "20"
     OTHER_LDFLAGS: "$(inherited) -lbsm -lsqlite3"
 
 targets:
@@ -31,6 +31,9 @@ targets:
       - path: scripts/import-littlesnitch.py
         buildPhase: resources
       - path: SnatchApp/Resources/AppIcon.icns
+        buildPhase: resources
+      - path: SnatchApp/Resources/canvas
+        type: folder
         buildPhase: resources
     settings:
       base:

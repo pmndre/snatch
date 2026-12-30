@@ -128,3 +128,12 @@ When configuring WireGuard (e.g. Mullvad) alongside Snatch and Tailscale:
 
 1. Call `snatch_status` and confirm `xpc_connected: true`, `filter_running: true`, `dns_proxy_running: true`, `sse_clients >= 1`.
 2. Set mode to `smart_guard` via `snatch_set_mode("smart_guard")`.
+
+## 9. Interactive Pine Canvas Dashboard (Bundled)
+
+Snatch ships a ready-to-run Poimandres-styled Pine Canvas app inside `/Applications/Snatch.app/Contents/Resources/canvas/` (`index.html`, `styles.css`, `app.js`, `world.js`, `data.js`).
+
+1. Create the Canvas in your conversation with `canvas({ action: "create", id: "snatch", title: "Snatch — Firewall & DNS", html: "<!doctype html><html><body>Loading Snatch…</body></html>", open: true })`.
+2. Copy the bundled files from `/Applications/Snatch.app/Contents/Resources/canvas/` into the returned canvas folder.
+3. Fetch live telemetry via Snatch's MCP tools (`snatch_status`, `snatch_list_pending`, `snatch_active_connections`, `snatch_list_rules`, `snatch_recent_connections`, `snatch_recent_dns`, `snatch_listening_sockets`, `snatch_traffic_summary`, `snatch_security_sweep`), write `data.js` (`window.SNATCH_SNAPSHOT = {...};`) or patch `pine.state`, and call `canvas({ action: "sync", id: "snatch", open: true })`.
+4. Handle incoming `<canvas-send>` actions (`source: "snatch-canvas"`, `op`: `set_mode`, `set_vpn`, `set_dns_upstream`, `dns_subscription`, `dns_block`, `add_rule`, `remove_rule`, `block_host`, `decide_flow`, `inspect_process`, `investigate`, `refresh`, `sweep`) by running the matching Snatch MCP tool and updating `pine.state` via `canvas({ action: "patch_state" })`. Agents can also customize or extend the HTML/CSS/JS directly in the canvas folder whenever asked.

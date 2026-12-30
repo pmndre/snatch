@@ -798,6 +798,8 @@ final class AppController: ObservableObject, SnatchControlDelegate {
         let tokenPath = ruleStore.configDirectory.appendingPathComponent("token").path
         let bridgePath = Bundle.main.url(forResource: "snatch-mcp-stdio", withExtension: "py")?.path
             ?? "/Applications/Snatch.app/Contents/Resources/snatch-mcp-stdio.py"
+        let canvasDir = Bundle.main.resourceURL?.appendingPathComponent("canvas").path
+            ?? "/Applications/Snatch.app/Contents/Resources/canvas"
         return """
         Set yourself up as my macOS firewall & encrypted DNS guardian using Snatch (already installed and running locally in `smart_guard` mode).
 
@@ -865,6 +867,29 @@ final class AppController: ObservableObject, SnatchControlDelegate {
 
         ## 7. Verify Connection
         Once I approve and paste the token, call `snatch_status` and confirm `xpc_connected: true`, `filter_running: true`, `dns_proxy_running: true`, `sse_clients >= 1`, and `mode: "smart_guard"`.
+
+        ## 8. Launch the Snatch Canvas UI (Interactive Dashboard in Pine)
+        Snatch bundles a ready-to-run Poimandres-styled Pine Canvas dashboard (mode switcher, live world arc map, 24h traffic chart, pending approvals, active & recent connections, DNS/blocklist controls, searchable rules editor, WireGuard relay picker, listening sockets, and 24h security sweep) at:
+        `\(canvasDir)` (`index.html`, `styles.css`, `app.js`, `world.js`, `data.js`).
+
+        Right after step 7 succeeds (or whenever I ask to open/rebuild the Snatch UI):
+        1. Call `canvas({ action: "create", id: "snatch", title: "Snatch — Firewall & DNS", html: "<!doctype html><html><body>Loading Snatch…</body></html>", open: true })` to create the conversation's canvas folder on disk (the tool reply prints its path).
+        2. Copy `\(canvasDir)/{index.html,styles.css,app.js,world.js}` into that canvas folder.
+        3. Populate live telemetry by calling `snatch_status`, `snatch_list_pending`, `snatch_active_connections`, `snatch_list_rules`, `snatch_recent_connections(limit: 100)`, `snatch_recent_dns(limit: 100)`, `snatch_listening_sockets`, `snatch_traffic_summary(group_by: "hour", since_hours: 24, limit: 24)`, and `snatch_security_sweep(window_hours: 24)`. Write the combined JSON into `<canvas-dir>/data.js` as `window.SNATCH_SNAPSHOT = { syncedAt, status, pending, active, recentConns, dns, rules, sockets, hourly, anomalies, topProcs, topDomains };` (the app accepts either raw MCP tool arrays or compact objects, and auto-geolocates common cloud/anycast ranges if `mapNodes` is omitted), then call `canvas({ action: "sync", id: "snatch", open: true })`.
+        4. **Save this `<canvas-send>` handler in your `AGENTS.md`:** The Canvas UI sends structured `{ source: "snatch-canvas", op, ... }` actions via `window.pine.send`. Whenever one arrives, run the matching Snatch MCP tool and update the live Canvas immediately via `canvas({ action: "patch_state", id: "snatch", ops: [...] })` (plus `toast: { text, ts }` so the UI clears its spinner cleanly):
+           - `set_mode` (`mode`) → `snatch_set_mode` → patch `mode`
+           - `set_vpn` (`enabled`, `profile?`) → `snatch_set_vpn` → patch `vpnConnected`, `vpnProfile`
+           - `set_dns_upstream` (`mode`) → `snatch_set_dns_upstream` → patch `dnsUpstream`
+           - `dns_subscription` (`id`, `enabled`) → `snatch_dns_subscriptions` → refresh & patch `dnsSubscriptions` / `status`
+           - `dns_block` (`action`, `domain`) → `snatch_dns_block` → patch `toast` (and refresh DNS log if needed)
+           - `add_rule` (`action`, `process?`, `host`, `port?`, `reason?`) → `snatch_add_rule` → push onto `addedRules`
+           - `remove_rule` (`id`) → `snatch_remove_rule` → push `id` onto `removedRuleIds`
+           - `block_host` (`host`, `process?`) → `snatch_dns_block` / `snatch_add_rule(action: "deny")` → patch `toast`
+           - `decide_flow` (`id`, `action`, `remember`) → `snatch_decide_flow` → refresh `pending`
+           - `inspect_process` (`path`) → `snatch_inspect_process` → summarize findings concisely in chat
+           - `investigate` (`category`, `process`, `target`) → drill in with `snatch_process_timeline` / `snatch_baseline_lookup` / `snatch_inspect_process` and report concisely
+           - `refresh` / `sweep` → re-fetch live Snatch data, rewrite `<canvas-dir>/data.js`, call `canvas({ action: "sync", id: "snatch" })`, and patch `syncedAt` + `toast`
+        5. The Canvas source is plain HTML/CSS/JS using `window.pine` (`pine.state`, `pine.send`) — feel free to customize, restyle, or extend the UI directly in `<canvas-dir>/` whenever I ask.
         """
     }
 
